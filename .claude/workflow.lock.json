@@ -1,6 +1,6 @@
 {
-  "version": "0.13.1",
-  "commit": "03f7f91",
+  "version": "0.14.0",
+  "commit": "b707828",
   "prefix": "ezaa",
   "design": false,
   "syncedAt": "2026-12-04",
@@ -15,8 +15,8 @@
     ".claude/skills/ezaa-issues/watch-video.mjs": "64e01f6bf06a347d",
     ".claude/skills/ezaa-issues/work.mjs": "7d3a3a117cb7aba7",
     ".claude/skills/ezaa-sprint/keep-awake.mjs": "e3f60843ec18e2a4",
-    ".claude/skills/ezaa-sprint/sprint.mjs": "6c15b7680c14e4d2",
-    ".claude/skills/ezaa-sprint/verdict.mjs": "41a6f085cf051e71",
+    ".claude/skills/ezaa-sprint/sprint.mjs": "d02e97266202b300",
+    ".claude/skills/ezaa-sprint/verdict.mjs": "ba8bc90e0a78c3cf",
     ".claude/hooks/guard-rules.mjs": "0193b424a2bfb561",
     ".claude/hooks/guard.mjs": "2f9da3f1c93df585",
     ".claude/hooks/permission-rules.mjs": "8b6275fa2bbb4506",
@@ -26,12 +26,12 @@
     ".claude/tests/guard.test.mjs": "228bf76cb9cdf406",
     ".claude/tests/inbox.test.mjs": "93913e79bd95941f",
     ".claude/tests/permission.test.mjs": "dbd0ddfdd1985532",
-    ".claude/tests/sprint.test.mjs": "e70c04e8b9e0cc89",
+    ".claude/tests/sprint.test.mjs": "717de884175fa86f",
     ".claude/skills/ezaa-sprint/repo.mjs": "47ac34a692ca3420",
     ".claude/hooks/repo.mjs": "5c47592db3c79247",
-    ".claude/skills/ezaa-issues/SKILL.md": "18011dc023783df5",
-    ".claude/skills/ezaa-sprint/SKILL.md": "2f03a156078ee67b",
+    ".claude/skills/ezaa-issues/SKILL.md": "c55ad078a0fd082e",
+    ".claude/skills/ezaa-sprint/SKILL.md": "fcb96d997b0b8d5f",
     ".claude/skills/ezaa-workflow-sync/SKILL.md": "a237026679ac5927",
-    ".claude/skills/ezaa-untangle/SKILL.md": "857ef3266232f978"
+    ".claude/skills/ezaa-untangle/SKILL.md": "6212481ed48c6c7c"
   }
 }

@@ -562,3 +562,61 @@ export function nothingLeft(reasons) {
   const parts = Object.entries(counts).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${n} ${k}`);
   return `NOTHING LEFT on the board that this sprint can work on${parts.length ? `: ${parts.join(' · ')}` : ''}.`;
 }
+
+
+// ---------- the sprint's record in its PR (claude-workflow#14) ----------
+// The PR is the sprint: started again after a checkpoint, on this machine or
+// another, with the state file lost or expired, `start` carries on the same
+// sprint from what its PR's body holds. The record is a hidden comment at the
+// end of the body sprint.mjs already owns, rewritten with it every time.
+
+/** What a sprint keeps across a restart; the flags (queue, lines, keep-going…) are the new start's. */
+export const RECORD_KEYS = ['startedAt', 'title', 'intro', 'done', 'skipped', 'handedOff', 'leftForWatched', 'questions', 'answersSeen', 'approvals', 'permissionAsks', 'resets', 'compactions', 'pr', 'ended'];
+const RECORD_RE = /<!-- sprint-record ([A-Za-z0-9+/=]+) -->/;
+
+/** The readings worth keeping: the first, each checkpoint and the last (the usage section's lines). */
+export function keptReadings(readings = []) {
+  const first = readings[0], last = readings.at(-1);
+  return [...new Set([first, ...readings.filter(r => r !== first && r.step === 'checkpoint'), last])].filter(Boolean);
+}
+
+/** The hidden block for the PR body. */
+export function sprintRecord(s) {
+  const r = {};
+  for (const k of RECORD_KEYS) if (s?.[k] != null) r[k] = s[k];
+  r.readings = keptReadings(s?.readings);
+  return `<!-- sprint-record ${Buffer.from(JSON.stringify(r), 'utf8').toString('base64')} -->`;
+}
+
+/** The record in a PR body, or null (none, or unreadable). */
+export function readRecord(body) {
+  const m = String(body || '').match(RECORD_RE);
+  if (!m) return null;
+  try { const r = JSON.parse(Buffer.from(m[1], 'base64').toString('utf8')); return r && typeof r === 'object' ? r : null; } catch { return null; }
+}
+
+/**
+ * Of the person's open PRs ({number, headRefName, body, updatedAt}), the sprint
+ * to carry on: a sprint/ branch whose record was not ended, the latest first.
+ * A PR from before records (no block) is never taken over.
+ */
+export function resumableSprint(prs = []) {
+  return prs
+    .filter(p => String(p.headRefName || '').startsWith('sprint/'))
+    .map(p => ({ ...p, record: readRecord(p.body) }))
+    .filter(p => p.record && !p.record.ended)
+    .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))[0] || null;
+}
+
+/** A new start's state with the record put back: its history, the new flags, its readings after the old. */
+export function resumeState(record, fresh, pr) {
+  const s = { ...fresh };
+  for (const k of RECORD_KEYS) if (record?.[k] != null) s[k] = record[k];
+  delete s.ended;
+  s.pr = pr ?? record?.pr ?? null;
+  s.done = (s.done || []).map(d => (d.pr == null && !d.repo ? { ...d, pr: s.pr } : d));
+  s.skipped = s.skipped || [];
+  s.readings = [...keptReadings(record?.readings), ...(fresh.readings || [])];
+  s.resumedAt = fresh.startedAt;
+  return s;
+}
