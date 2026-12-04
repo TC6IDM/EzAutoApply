@@ -7,6 +7,29 @@ import {
   DEFAULT_SMALL_AT, DEFAULT_NEW_AT, DEFAULT_STOP_AT, DEFAULT_WEEKLY_NEW_AT, DEFAULT_WEEKLY_STOP_AT, FABLE_LINES, LARGE_SESSION_AT, LARGE_WEEKLY_UNDER,
 } from '../skills/ezaa-sprint/verdict.mjs';
 
+// keep-awake.mjs: the machine keeps working while a sprint is on, screens free to go dark.
+import { sprintLive, holdCommand, LIVE_MINUTES } from '../skills/ezaa-sprint/keep-awake.mjs';
+
+test('keep-awake: held while the sprint is live, let go when it ends or goes quiet', () => {
+  const now = Date.parse('2026-12-04T03:00:00Z');
+  assert.equal(sprintLive({ exists: true, mtimeMs: now - 10 * 60e3, ended: false }, now), true);
+  assert.equal(sprintLive({ exists: true, mtimeMs: now - 10 * 60e3, ended: true }, now), false, 'ended');
+  assert.equal(sprintLive({ exists: false, mtimeMs: now, ended: false }, now), false, 'state gone');
+  assert.equal(sprintLive({ exists: true, mtimeMs: now - (LIVE_MINUTES + 1) * 60e3, ended: false }, now), false, 'a closed session lets go');
+  assert.ok(LIVE_MINUTES * 60 > 3600, 'longer than the longest keep-going wake');
+});
+
+test('keep-awake: the system is held, never the display', () => {
+  const [win, winArgs] = holdCommand('win32');
+  assert.equal(win, 'powershell.exe');
+  const script = winArgs.at(-1);
+  assert.match(script, /SetThreadExecutionState\(\[uint32\]2147483649\)/, 'ES_CONTINUOUS | ES_SYSTEM_REQUIRED, as a positive number');
+  assert.equal(2147483649, 0x80000000 + 0x1);
+  assert.doesNotMatch(script, /2147483651/, 'no ES_DISPLAY_REQUIRED');
+  assert.deepEqual(holdCommand('darwin'), ['caffeinate', ['-i']]);
+  assert.equal(holdCommand('freebsd'), null);
+});
+
 const soon = new Date(Date.now() + 3600e3).toISOString();
 const u = (session, weekly) => ({ session, weekly, sessionResets: soon, weeklyResets: soon });
 const v = (session, weekly, lines) => judge(u(session, weekly), lines).verdict;
