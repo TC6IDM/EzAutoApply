@@ -77,6 +77,7 @@ import { join, resolve } from 'node:path';
 import https from 'node:https';
 // The permission hook's rules (a synced repo keeps hooks in .claude/hooks, two folders up).
 import { readAnswer } from '../../hooks/permission-rules.mjs';
+import { ensureKeepAwake } from './keep-awake.mjs';
 
 import { REPO, REPO_NAME, OWNER, PROJECT, MILESTONE_ORDER as MILESTONES, LINKED_REPOS, linkedRepoOf, NAME, PREFIX, NEEDS_LIVE_TEXT } from './repo.mjs';
 import { STALE_HOURS, KEEP_GOING_STALE_HOURS, DEFAULT_SMALL_AT, DEFAULT_NEW_AT, DEFAULT_STOP_AT, DEFAULT_WEEKLY_NEW_AT, DEFAULT_WEEKLY_STOP_AT, FABLE_LINES, LARGE_SESSION_AT, LARGE_WEEKLY_UNDER, DEFAULT_ISSUE_COST, defaultLines, until, judge, isLarge, largeAllowed, averageCost, finishRefusal, takenAway, USAGE_FIELD, MEASURED_AFTER, issueUsage, usageNote, sizeAverages, expectedCost, misSized, readingLine, usageLines, decisionsComment, answersSince, answeredTexts, openQuestions, numberQuestions, nowLine, stopReason, wakeAt, pauseLine, withDone, findStalls, stallSummary, takeable, nothingLeft, TIERS, HANDED_OFF, WATCHED, WATCHED_LABEL, watchedLines } from './verdict.mjs';
@@ -615,6 +616,8 @@ function lateAnswers(s) {
 
 // ---------- commands ----------
 const s = readState();
+// While a sprint is on, the machine keeps working with its screens off (keep-awake.mjs).
+if (s && !s.ended) ensureKeepAwake(STATE);
 
 // Where a session's wall-clock time went (claude-workflow#2): every gap of
 // --min minutes (5) or more in this project's Claude Code transcripts from the
