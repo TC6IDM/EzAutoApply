@@ -9,8 +9,11 @@
 // starts one detached watcher (this file, `node keep-awake.mjs watch <state>`)
 // unless one is already running. The watcher holds the platform's "system
 // required, display may sleep" request and lets go, and exits, once the sprint
-// is no longer live: its state file gone, ended, or not written for longer than
-// a keep-going wake (so a closed session never keeps the machine up for long).
+// is no longer live: its state file gone, ended, or quiet for longer than a
+// keep-going wake (so a closed session never keeps the machine up for long).
+// Quiet means neither the state file nor the heartbeat was written: every
+// sprint.mjs command, the PostToolUse budget hook included, writes the
+// heartbeat, so a long issue with no sprint command for an hour still holds.
 // Closing the lid or pressing the power button still sleeps: those are the
 // person's own choice, and no request overrides them.
 import { spawn } from 'node:child_process';
@@ -22,10 +25,13 @@ import { fileURLToPath } from 'node:url';
 /** A keep-going sprint wakes at most every 3600 s (ScheduleWakeup's cap); a little more for slack. */
 export const LIVE_MINUTES = 75;
 
-/** Whether a sprint still wants the machine awake: its state there, not ended, written recently. */
-export function sprintLive({ exists, mtimeMs, ended }, now = Date.now()) {
-  return Boolean(exists) && !ended && now - mtimeMs < LIVE_MINUTES * 60e3;
+/** Whether a sprint still wants the machine awake: its state there, not ended, and it or the heartbeat written recently. */
+export function sprintLive({ exists, mtimeMs, beatMs = 0, ended }, now = Date.now()) {
+  return Boolean(exists) && !ended && now - Math.max(mtimeMs, beatMs) < LIVE_MINUTES * 60e3;
 }
+
+/** The heartbeat beside the state file: written at every sprint.mjs command while the sprint is on. */
+const beatFile = stateFile => join(dirname(stateFile), 'keep-awake.beat');
 
 /** The command that holds the request on this platform, or null where there is none. */
 export function holdCommand(os = platform()) {
@@ -44,9 +50,11 @@ export function holdCommand(os = platform()) {
 function readLive(stateFile) {
   try {
     const mtimeMs = statSync(stateFile).mtimeMs;
+    let beatMs = 0;
+    try { beatMs = statSync(beatFile(stateFile)).mtimeMs; } catch {}
     let ended = false;
     try { ended = JSON.parse(readFileSync(stateFile, 'utf8')).ended === true; } catch {}
-    return sprintLive({ exists: true, mtimeMs, ended });
+    return sprintLive({ exists: true, mtimeMs, beatMs, ended });
   } catch { return false; }
 }
 
@@ -58,6 +66,8 @@ function alive(pid) {
 export function ensureKeepAwake(stateFile) {
   try {
     if (process.env.SPRINT_KEEP_AWAKE === '0' || !holdCommand()) return false;
+    // Claude is at work on the sprint: the watcher counts this as a sign of life.
+    try { writeFileSync(beatFile(stateFile), new Date().toISOString()); } catch {}
     const pidFile = join(dirname(stateFile), 'keep-awake.pid');
     if (existsSync(pidFile) && alive(Number(readFileSync(pidFile, 'utf8')))) return true;
     const child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'watch', stateFile], { detached: true, stdio: 'ignore', windowsHide: true });
