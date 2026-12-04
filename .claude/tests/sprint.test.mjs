@@ -16,6 +16,10 @@ test('keep-awake: held while the sprint is live, let go when it ends or goes qui
   assert.equal(sprintLive({ exists: true, mtimeMs: now - 10 * 60e3, ended: true }, now), false, 'ended');
   assert.equal(sprintLive({ exists: false, mtimeMs: now, ended: false }, now), false, 'state gone');
   assert.equal(sprintLive({ exists: true, mtimeMs: now - (LIVE_MINUTES + 1) * 60e3, ended: false }, now), false, 'a closed session lets go');
+  // A long issue with no sprint command: the hook's heartbeat keeps it held.
+  assert.equal(sprintLive({ exists: true, mtimeMs: now - 3 * 3600e3, beatMs: now - 2 * 60e3, ended: false }, now), true, 'the heartbeat holds');
+  assert.equal(sprintLive({ exists: true, mtimeMs: now - 3 * 3600e3, beatMs: now - (LIVE_MINUTES + 1) * 60e3, ended: false }, now), false, 'a stopped heartbeat lets go');
+  assert.equal(sprintLive({ exists: true, mtimeMs: now - 3 * 3600e3, beatMs: now, ended: true }, now), false, 'ended wins over a heartbeat');
   assert.ok(LIVE_MINUTES * 60 > 3600, 'longer than the longest keep-going wake');
 });
 
