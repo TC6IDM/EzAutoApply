@@ -80,7 +80,7 @@ import { readAnswer } from '../../hooks/permission-rules.mjs';
 import { ensureKeepAwake } from './keep-awake.mjs';
 
 import { REPO, REPO_NAME, OWNER, PROJECT, MILESTONE_ORDER as MILESTONES, LINKED_REPOS, linkedRepoOf, NAME, PREFIX, NEEDS_LIVE_TEXT } from './repo.mjs';
-import { STALE_HOURS, KEEP_GOING_STALE_HOURS, DEFAULT_SMALL_AT, DEFAULT_NEW_AT, DEFAULT_STOP_AT, DEFAULT_WEEKLY_NEW_AT, DEFAULT_WEEKLY_STOP_AT, FABLE_LINES, LARGE_SESSION_AT, LARGE_WEEKLY_UNDER, DEFAULT_ISSUE_COST, defaultLines, until, judge, isLarge, largeAllowed, averageCost, finishRefusal, takenAway, USAGE_FIELD, MEASURED_AFTER, issueUsage, usageNote, sizeAverages, expectedCost, misSized, readingLine, usageLines, decisionsComment, answersSince, answeredTexts, openQuestions, numberQuestions, nowLine, stopReason, wakeAt, pauseLine, withDone, findStalls, stallSummary, takeable, nothingLeft, TIERS, HANDED_OFF, WATCHED, WATCHED_LABEL, watchedLines } from './verdict.mjs';
+import { STALE_HOURS, KEEP_GOING_STALE_HOURS, DEFAULT_SMALL_AT, DEFAULT_NEW_AT, DEFAULT_STOP_AT, DEFAULT_WEEKLY_NEW_AT, DEFAULT_WEEKLY_STOP_AT, FABLE_LINES, LARGE_SESSION_AT, LARGE_WEEKLY_UNDER, DEFAULT_ISSUE_COST, defaultLines, until, judge, isLarge, largeAllowed, averageCost, finishRefusal, takenAway, USAGE_FIELD, MEASURED_AFTER, issueUsage, usageNote, sizeAverages, expectedCost, misSized, readingLine, usageLines, decisionsComment, answersSince, answeredTexts, openQuestions, numberQuestions, nowLine, stopReason, wakeAt, pauseLine, withDone, findStalls, stallSummary, takeable, nothingLeft, TIERS, HANDED_OFF, WATCHED, WATCHED_LABEL, watchedLines, sprintRecord, readRecord, resumableSprint, resumeState } from './verdict.mjs';
 const DIR = join(tmpdir(), `${PREFIX}-sprint`);
 const STATE = join(DIR, 'state.json');
 const CACHE = join(DIR, 'usage.json');
@@ -302,7 +302,9 @@ function prBody(s, pr, running) {
   if (usage.length) lines.push('', ...usage);
   lines.push('', running
     ? `_The sprint is still running: each issue arrives as its own commit and its card moves to In Review. The "${RUNNING}" label holds CI back until the checkpoint takes it off (CI then runs once; take it off by hand to run CI sooner). It can be merged at any time; a later issue then opens a new PR._`
-    : pauseLine(s), '', ATTRIBUTION);
+    : pauseLine(s), '', ATTRIBUTION,
+  // The sprint's record (claude-workflow#14): a restart, on any machine, carries on from it.
+  sprintRecord({ ...s, pr: pr ?? s.pr ?? null }));
   return lines.join('\n');
 }
 
@@ -839,6 +841,24 @@ if (action === 'lines') {
   process.exit(0);
 }
 
+// Brings origin/main into the sprint branch; a conflict is undone and named, never left half merged.
+function mergeMain(branch) {
+  try { sh('git', ['merge', '--no-edit', 'origin/main']); }
+  catch (e) {
+    try { sh('git', ['merge', '--abort'], true); } catch {}
+    console.log(`${branch}: merging origin/main conflicts; resolve it by hand (git merge origin/main), then start again.\n${String(e.message).split('\n').slice(0, 6).join('\n')}`);
+    process.exit(2);
+  }
+}
+
+// The person's open sprint PR to carry on (claude-workflow#14), or null.
+function findOpenSprint() {
+  try {
+    const mine = JSON.parse(sh('gh', ['pr', 'list', '--repo', REPO, '--author', '@me', '--state', 'open', '--json', 'number,headRefName,body,updatedAt', '--limit', '30']));
+    return resumableSprint(mine);
+  } catch (e) { console.log(`(could not look for an open sprint PR: ${String(e.message).split('\n')[0]}; starting a new sprint)`); return null; }
+}
+
 if (action === 'start') {
   if (s) { console.log(`A sprint is already on: ${s.branch}, started ${s.startedAt}. Carry on with it, or run "end" first.`); process.exit(1); }
   const dirty = sh('git', ['status', '--porcelain']);
@@ -856,7 +876,7 @@ if (action === 'start') {
   const j = judge(u, { smallAt, newAt, stopAt, weeklyNewAt, weeklyStopAt });
   console.log(j.line);
   if (j.verdict !== 'GO' && j.verdict !== 'SMALL') { console.log('Not enough room to start a sprint now.'); process.exit(3); }
-  let branch;
+  let branch, resumed = null;
   // --external <path>: the issues' work lands in ANOTHER repo's checkout (the
   // showcase site, TC6IDM.github.io: its own rules, its own fable/* branch and
   // PR). This repo's branch is left exactly where it is and gets no commits;
@@ -872,7 +892,24 @@ if (action === 'start') {
     // chose it), with main brought in first. Only a sprint/ branch.
     branch = sh('git', ['branch', '--show-current']);
     if (!branch.startsWith('sprint/')) { console.log(`--here needs a sprint/ branch; this is ${branch || 'no branch'}`); process.exit(1); }
-    sh('git', ['merge', '--no-edit', 'origin/main']);
+    mergeMain(branch);
+    if (!flag('new')) {
+      try {
+        const open = JSON.parse(sh('gh', ['pr', 'list', '--repo', REPO, '--head', branch, '--state', 'open', '--json', 'number,headRefName,body,updatedAt', '--limit', '5']));
+        resumed = resumableSprint(open);
+      } catch { console.log('(could not read the branch\'s PR; starting a fresh record on it)'); }
+    }
+  } else if (!flag('new') && (resumed = findOpenSprint())) {
+    // The PR is the sprint (claude-workflow#14): a checkpointed, unended sprint PR of the person's is carried on.
+    branch = resumed.headRefName;
+    sh('git', ['fetch', 'origin', branch]);
+    if (branchExists('.', branch)) {
+      sh('git', ['switch', branch]);
+      try { sh('git', ['merge', '--ff-only', `origin/${branch}`], true); }
+      catch { console.log(`(the local ${branch} has commits origin lacks, or the other way about; left as it is)`); }
+    } else sh('git', ['switch', '-c', branch, '--track', `origin/${branch}`]);
+    sh('git', ['fetch', 'origin', 'main']);
+    mergeMain(branch);
   } else {
     sh('git', ['fetch', 'origin', 'main']);
     const stamp = new Date().toISOString().slice(0, 16).replace('T', '-').replace(':', '');
@@ -885,8 +922,12 @@ if (action === 'start') {
   const queue = expandNamed(parseIssues(opt('issues')));
   if (flag('only') && !queue.length) { console.log('--only needs --issues'); process.exit(1); }
   const avoid = parseIssues(opt('avoid'));
-  const state = { startedAt: new Date().toISOString(), branch, smallAt, newAt, stopAt, weeklyNewAt, weeklyStopAt, keepGoing: flag('keep-going'), greedy: !flag('no-greedy'), mine: flag('mine'), label: opt('label') || null, external, queue, only: flag('only'), avoid, done: [], skipped: [], current: null, readings: [] };
+  let state = { startedAt: new Date().toISOString(), branch, smallAt, newAt, stopAt, weeklyNewAt, weeklyStopAt, keepGoing: flag('keep-going'), greedy: !flag('no-greedy'), mine: flag('mine'), label: opt('label') || null, external, queue, only: flag('only'), avoid, done: [], skipped: [], current: null, readings: [] };
   record(state, u, 'start');
+  if (resumed) {
+    state = resumeState(resumed.record, state, resumed.number);
+    console.log(`carrying on the sprint of PR #${resumed.number} (started ${new Date(state.startedAt).toLocaleString()}): ${state.done.length} done, ${state.skipped.length} passed over, ${(state.questions || []).length} questions; start --new for a fresh sprint and PR`);
+  }
   writeState(state);
   // The linked repos' worktrees (#57); an --external sprint works one other checkout by hand instead.
   if (!external) { try { for (const line of linkRepos(state)) console.log(`linked ${line}`); } catch (e) { console.log(`(linking the other repos failed: ${e.message}; sprint.mjs link retries)`); } }
@@ -907,7 +948,7 @@ if (action === 'start') {
       catch (e) { console.log(`could not set the auto-compact window (${e.message}); compaction stays at its usual point`); }
     }
   }
-  console.log(`sprint on: ${external ? `work lands in ${external} (this repo stays on ${branch}, no commits here)` : `branch ${branch} from origin/main`}${queue.length ? `, first ${queue.map(n => `#${n}`).join(' ')}${state.only ? ' and nothing else' : ''}` : ''}${state.mine ? ', only issues assigned to you' : ''}${state.label ? `, only issues labelled ${state.label}` : ''}${state.keepGoing ? ', keep going after resets' : ''}`);
+  console.log(`sprint on${resumed ? ' again' : ''}: ${external ? `work lands in ${external} (this repo stays on ${branch}, no commits here)` : `branch ${branch} from origin/main`}${queue.length ? `, first ${queue.map(n => `#${n}`).join(' ')}${state.only ? ' and nothing else' : ''}` : ''}${state.mine ? ', only issues assigned to you' : ''}${state.label ? `, only issues labelled ${state.label}` : ''}${state.keepGoing ? ', keep going after resets' : ''}`);
   console.log(inboxLine('Do the Inbox pass before the first issue.'));
   process.exit(0);
 }

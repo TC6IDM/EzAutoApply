@@ -470,3 +470,67 @@ test('work.mjs accepts every action it handles after the issue lookup, handoff i
   assert.ok(handled.includes('handoff'));
   for (const name of handled) assert.ok(accepted.includes(name), `work.mjs ${name} is handled but refused by the usage check`);
 });
+
+// claude-workflow#14: the PR is the sprint; a restart carries on from the record in its body.
+import { sprintRecord, readRecord, resumableSprint, resumeState, keptReadings } from '../skills/ezaa-sprint/verdict.mjs';
+
+const earlier = {
+  startedAt: '2026-12-01T20:00:00Z', branch: 'sprint/2026-12-01-2000', keepGoing: true, queue: [5], title: 'Ten fixes',
+  done: [{ n: 3, title: 'A fix — with "quotes" and -->', cost: 4, weeklyCost: 1, device: true, pr: 40 }, { n: 4, title: 'Another', cost: 2, pr: 40 }],
+  skipped: [{ n: 9, why: 'needs a decision' }], questions: [{ n: 1, text: 'Which?' }], intro: { pr: 40, text: 'What they add up to' }, pr: 40,
+  readings: [{ at: '2026-12-01T20:00:00Z', session: 5, step: 'start' }, { at: '2026-12-01T21:00:00Z', session: 30, step: 'finish' }, { at: '2026-12-01T22:00:00Z', session: 95, step: 'checkpoint' }, { at: '2026-12-01T22:05:00Z', session: 96, step: 'budget' }],
+};
+const bodyWith = s => `## Done\n- …\n\n${sprintRecord(s)}`;
+const fresh = () => ({ startedAt: '2026-12-02T08:00:00Z', branch: 'sprint/2026-12-01-2000', keepGoing: false, queue: [7, 8], done: [], skipped: [], current: null, readings: [{ at: '2026-12-02T08:00:00Z', session: 2, step: 'start' }] });
+
+test('record: written into the body and read back whole, whatever the titles hold', () => {
+  const r = readRecord(bodyWith(earlier));
+  assert.deepEqual(r.done, earlier.done);
+  assert.deepEqual(r.skipped, earlier.skipped);
+  assert.equal(r.startedAt, earlier.startedAt);
+  assert.equal(r.pr, 40);
+  assert.equal(r.queue, undefined, "the flags are the new start's");
+  assert.deepEqual(r.readings.map(x => x.step), ['start', 'checkpoint', 'budget'], 'the first, each checkpoint and the last');
+  assert.equal(readRecord('no record here'), null);
+  assert.equal(readRecord('<!-- sprint-record !!! -->'), null);
+  assert.equal(readRecord('<!-- sprint-record bm90IGpzb24= -->'), null, 'not JSON');
+  assert.deepEqual(keptReadings([]), []);
+});
+
+test('record: resume after a checkpoint carries on the same sprint with the new flags', () => {
+  const s = resumeState(readRecord(bodyWith(earlier)), fresh(), 40);
+  assert.equal(s.startedAt, earlier.startedAt, 'its first start');
+  assert.deepEqual(s.done.map(d => d.n), [3, 4], 'one Done list for the whole sprint');
+  assert.equal(s.done[0].cost, 4);
+  assert.deepEqual(s.skipped, earlier.skipped);
+  assert.deepEqual(s.questions, earlier.questions);
+  assert.deepEqual(s.queue, [7, 8], 'the new start\'s issues');
+  assert.equal(s.keepGoing, false, 'the new start\'s flags');
+  assert.equal(s.pr, 40);
+  assert.equal(s.readings[0].at, earlier.readings[0].at, 'usage at its first start');
+  assert.equal(s.readings.at(-1).at, '2026-12-02T08:00:00Z', 'then the restart\'s reading');
+  assert.equal(s.ended, undefined);
+  assert.equal(s.resumedAt, '2026-12-02T08:00:00Z');
+});
+
+test('record: with no state file the open PR alone is enough; an ended or recordless one is never taken', () => {
+  const prs = [
+    { number: 39, headRefName: 'sprint/old', body: bodyWith({ ...earlier, ended: true }), updatedAt: '2026-12-01T23:00:00Z' },
+    { number: 38, headRefName: 'sprint/before-records', body: '## Done\n- Fixes #1', updatedAt: '2026-12-01T23:30:00Z' },
+    { number: 37, headRefName: 'chore/claude-workflow-0.14.0', body: bodyWith(earlier), updatedAt: '2026-12-02T00:00:00Z' },
+    { number: 40, headRefName: 'sprint/2026-12-01-2000', body: bodyWith(earlier), updatedAt: '2026-12-01T22:05:00Z' },
+  ];
+  const pick = resumableSprint(prs);
+  assert.equal(pick.number, 40);
+  assert.equal(pick.record.done.length, 2);
+  assert.equal(resumableSprint(prs.filter(p => p.number !== 40)), null, 'after end: a new sprint and PR');
+  assert.equal(resumableSprint([]), null);
+  const newer = { number: 41, headRefName: 'sprint/2026-12-02-0100', body: bodyWith({ ...earlier, pr: 41 }), updatedAt: '2026-12-02T01:00:00Z' };
+  assert.equal(resumableSprint([...prs, newer]).number, 41, 'the latest of two');
+});
+
+test('record: an entry finished before the PR existed takes the PR number on resume', () => {
+  const s = resumeState({ done: [{ n: 5, title: 'x' }, { n: 6, repo: 'other' }], startedAt: 'then' }, fresh(), 44);
+  assert.equal(s.done[0].pr, 44);
+  assert.equal(s.done[1].pr, undefined, "a linked repo's issue stays on that repo's PR");
+});
