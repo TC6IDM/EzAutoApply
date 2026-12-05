@@ -534,3 +534,39 @@ test('record: an entry finished before the PR existed takes the PR number on res
   assert.equal(s.done[0].pr, 44);
   assert.equal(s.done[1].pr, undefined, "a linked repo's issue stays on that repo's PR");
 });
+
+// The board's Ready column (PTrainr #1372): what it holds is what a sprint takes.
+import { isReady, readyMoves, READY } from '../skills/ezaa-issues/ready-rules.mjs';
+
+test('Ready holds exactly the unassigned issues a plain sprint would take', () => {
+  const labelSets = [
+    ['who:claude'], ['who:claude', 'type:task'], ['who:claude', 'type:decision'], ['who:claude', 'type:epic'],
+    ['who:claude', 'inbox'], ['who:claude', 'status:blocked'], ['who:claude', 'status:claude-part-done'],
+    ['who:you'], ['who:together'], ['who:lawyer'], ['type:task'], [],
+  ];
+  for (const labels of labelSets) for (const status of [null, 'Todo', 'In Progress', 'In Review', 'Done']) {
+    const t = takeable({ labels, assignees: [] }, status, { me: 'me' });
+    const sprintTakes = t.tier !== null && status !== 'In Progress';
+    assert.equal(isReady({ labels }, status), sprintTakes, `${labels.join(' ') || 'no labels'} on ${status}`);
+  }
+});
+
+test('Ready leaves out parents, closed issues and the columns past Todo', () => {
+  assert.equal(isReady({ labels: ['who:claude'], openSubIssues: 2 }, 'Todo'), false);
+  assert.equal(isReady({ labels: ['who:claude'], state: 'CLOSED' }, 'Todo'), false);
+  assert.equal(isReady({ labels: ['who:claude'] }, READY), true);
+  for (const s of ['In Progress', 'In Review', 'Done']) assert.equal(isReady({ labels: ['who:claude'] }, s), false);
+});
+
+test('readyMoves fills Ready from Todo, empties it of blocked cards, and never touches work in hand', () => {
+  const moves = readyMoves([
+    { id: 'a', n: 1, status: 'Todo', labels: ['who:claude'] },
+    { id: 'b', n: 2, status: null, labels: ['who:claude'] },
+    { id: 'c', n: 3, status: READY, labels: ['who:claude', 'status:blocked'] },
+    { id: 'd', n: 4, status: READY, labels: ['who:claude'] },
+    { id: 'e', n: 5, status: 'In Progress', labels: ['who:claude'] },
+    { id: 'f', n: 6, status: 'In Review', labels: ['who:claude'] },
+    { id: 'g', n: 7, status: 'Todo', labels: ['who:you'] },
+  ]);
+  assert.deepEqual(moves.map(m => [m.n, m.to]), [[1, READY], [2, READY], [3, 'Todo']]);
+});
