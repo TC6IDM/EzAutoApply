@@ -535,38 +535,51 @@ test('record: an entry finished before the PR existed takes the PR number on res
   assert.equal(s.done[1].pr, undefined, "a linked repo's issue stays on that repo's PR");
 });
 
-// The board's Ready column (PTrainr #1372): what it holds is what a sprint takes.
-import { isReady, readyMoves, READY } from '../skills/ezaa-issues/ready-rules.mjs';
+// The board's Ready and Awaiting decision columns (PTrainr #1372).
+import { isReady, awaitsDecision, readyMoves, READY, AWAITING } from '../skills/ezaa-issues/ready-rules.mjs';
 
-test('Ready holds exactly the unassigned issues a plain sprint would take', () => {
+test('Ready holds exactly what a keep-going sprint would take', () => {
   const labelSets = [
     ['who:claude'], ['who:claude', 'type:task'], ['who:claude', 'type:decision'], ['who:claude', 'type:epic'],
     ['who:claude', 'inbox'], ['who:claude', 'status:blocked'], ['who:claude', 'status:claude-part-done'],
-    ['who:you'], ['who:together'], ['who:lawyer'], ['type:task'], [],
+    ['who:you'], ['who:together', 'type:decision'], ['who:lawyer'], ['who:you', 'status:needs-decision'], ['type:task'], [],
   ];
-  for (const labels of labelSets) for (const status of [null, 'Todo', 'In Progress', 'In Review', 'Done']) {
-    const t = takeable({ labels, assignees: [] }, status, { me: 'me' });
-    const sprintTakes = t.tier !== null && status !== 'In Progress';
-    assert.equal(isReady({ labels }, status), sprintTakes, `${labels.join(' ') || 'no labels'} on ${status}`);
+  for (const labels of labelSets) for (const status of [null, 'Todo']) {
+    const t = takeable({ labels, assignees: [] }, status, { me: 'me', keepGoing: true, greedy: true });
+    assert.equal(isReady({ labels }, status), t.tier !== null, `${labels.join(' ') || 'no labels'} on ${status}`);
   }
+  assert.equal(isReady({ labels: ['who:claude'], openBlockers: 1 }, 'Todo'), false);
 });
 
-test('Ready leaves out parents, closed issues and the columns past Todo', () => {
+test('Awaiting decision holds what waits on a decision, and nothing a sprint can do', () => {
+  assert.equal(awaitsDecision({ labels: ['who:you', 'status:needs-decision'] }, 'Todo'), true);
+  assert.equal(awaitsDecision({ labels: ['who:claude', 'type:decision', 'status:claude-part-done'] }, 'Todo'), true);
+  assert.equal(awaitsDecision({ labels: ['who:you', 'status:claude-part-done'] }, 'Todo'), false, 'a real-world step, not a decision');
+  assert.equal(awaitsDecision({ labels: ['who:you', 'status:needs-decision', 'status:blocked'] }, 'Todo'), false);
+  assert.equal(awaitsDecision({ labels: ['status:needs-decision'], openSubIssues: 1 }, 'Todo'), false);
+  assert.equal(awaitsDecision({ labels: ['status:needs-decision'] }, 'In Review'), false);
+});
+
+test('Ready and Awaiting decision leave out parents, closed issues and the columns past Todo', () => {
   assert.equal(isReady({ labels: ['who:claude'], openSubIssues: 2 }, 'Todo'), false);
   assert.equal(isReady({ labels: ['who:claude'], state: 'CLOSED' }, 'Todo'), false);
   assert.equal(isReady({ labels: ['who:claude'] }, READY), true);
   for (const s of ['In Progress', 'In Review', 'Done']) assert.equal(isReady({ labels: ['who:claude'] }, s), false);
 });
 
-test('readyMoves fills Ready from Todo, empties it of blocked cards, and never touches work in hand', () => {
-  const moves = readyMoves([
+test('readyMoves fills both columns, empties them of what stopped qualifying, and never touches work in hand', () => {
+  const items = [
     { id: 'a', n: 1, status: 'Todo', labels: ['who:claude'] },
-    { id: 'b', n: 2, status: null, labels: ['who:claude'] },
+    { id: 'b', n: 2, status: null, labels: ['who:you'] },
     { id: 'c', n: 3, status: READY, labels: ['who:claude', 'status:blocked'] },
     { id: 'd', n: 4, status: READY, labels: ['who:claude'] },
     { id: 'e', n: 5, status: 'In Progress', labels: ['who:claude'] },
     { id: 'f', n: 6, status: 'In Review', labels: ['who:claude'] },
-    { id: 'g', n: 7, status: 'Todo', labels: ['who:you'] },
-  ]);
-  assert.deepEqual(moves.map(m => [m.n, m.to]), [[1, READY], [2, READY], [3, 'Todo']]);
+    { id: 'g', n: 7, status: 'Todo', labels: ['who:you', 'status:needs-decision'] },
+    { id: 'h', n: 8, status: READY, labels: ['who:you', 'status:claude-part-done'] },
+    { id: 'i', n: 9, status: AWAITING, labels: ['who:you'] },
+  ];
+  assert.deepEqual(readyMoves(items).map(m => [m.n, m.to]), [[1, READY], [2, READY], [3, 'Todo'], [7, AWAITING], [8, 'Todo'], [9, READY]]);
+  // A board with only Ready: decisions stay on Todo.
+  assert.deepEqual(readyMoves(items, [READY]).map(m => [m.n, m.to]), [[1, READY], [2, READY], [3, 'Todo'], [8, 'Todo'], [9, READY]]);
 });

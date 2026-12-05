@@ -22,9 +22,11 @@
 //     Also assigns sub-issues from their parent (assign-down, below).
 //     Then the Ready column (ready, below).
 //   node .claude/skills/<prefix>-issues/work.mjs ready
-//     Moves every card a sprint would pick up (open, who:claude, no status: label, not a parent
-//     or the Inbox) from Todo to Ready, and every Ready card that stopped qualifying back to Todo.
-//     Needs a "Ready" option on the Status field, added by hand once; without it, says so.
+//     Moves every card a keep-going sprint can work on (open, not a parent or the Inbox, no
+//     status: label, no open blocked-by link, whoever's it is) to Ready, every card whose next
+//     step is a person's decision (status:needs-decision, or a type:decision Claude prepared) to
+//     Awaiting decision, and a card that stopped qualifying back to Todo. Uses the Status
+//     options "Ready" and "Awaiting decision" the board has (added by hand once); none: says so.
 //   node .claude/skills/<prefix>-issues/work.mjs assign-down [65]
 //     Whoever a parent is assigned to owns its sub-issues: every open issue nobody is assigned to
 //     gets the assignees of the nearest assigned parent above it, at any depth (only under #65 if
@@ -33,7 +35,7 @@
 import { gh as ghRun } from './gh.mjs';
 
 import { REPO, REPO_NAME, OWNER, PROJECT } from './config.mjs';
-import { READY, readyMoves } from './ready-rules.mjs';
+import { READY, AWAITING, readyMoves } from './ready-rules.mjs';
 const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const args = process.argv.slice(2);
 const [action, numberArg] = args;
@@ -76,8 +78,9 @@ function assignDown(under) {
   console.log(changed ? `${changed} sub-issue(s) assigned from their parent` : 'every sub-issue of an assigned parent is already assigned');
 }
 
-// The board's Ready column (#1372 in PTrainr): every card a sprint would pick up moves
-// there from Todo, and back to Todo once it is blocked, waiting on a person or a parent.
+// The board's Ready and Awaiting decision columns (#1372 in PTrainr, ready-rules.mjs): every
+// card a keep-going sprint can work on goes to Ready, every card waiting on a person's decision
+// to Awaiting decision, and back to Todo once neither holds.
 // The Status field needs a "Ready" option, added once by hand in the project's settings
 // (rewriting the field's options through the API can clear every card's Status).
 function readyPass() {
@@ -85,7 +88,7 @@ function readyPass() {
     field(name:"Status"){ ... on ProjectV2SingleSelectField { id options { id name } } }
     items(first:100, after:$after){ pageInfo { hasNextPage endCursor }
       nodes { id isArchived fieldValueByName(name:"Status"){ ... on ProjectV2ItemFieldSingleSelectValue { name } }
-        content { ... on Issue { number state labels(first:30){ nodes { name } } subIssuesSummary { total completed } } } } } } } }`;
+        content { ... on Issue { number state labels(first:30){ nodes { name } } subIssuesSummary { total completed } issueDependenciesSummary { blockedBy } } } } } } } }`;
   let after = null, project;
   const items = [];
   do {
@@ -96,19 +99,19 @@ function readyPass() {
       const c = item.content;
       if (item.isArchived || !c?.number) continue;
       items.push({ id: item.id, n: c.number, state: c.state, status: item.fieldValueByName?.name ?? null,
-        labels: c.labels.nodes.map(l => l.name), openSubIssues: (c.subIssuesSummary?.total || 0) - (c.subIssuesSummary?.completed || 0) });
+        labels: c.labels.nodes.map(l => l.name), openSubIssues: (c.subIssuesSummary?.total || 0) - (c.subIssuesSummary?.completed || 0), openBlockers: c.issueDependenciesSummary?.blockedBy || 0 });
     }
     after = project.items.pageInfo.hasNextPage ? project.items.pageInfo.endCursor : null;
   } while (after);
   const options = new Map(project.field.options.map(o => [o.name, o.id]));
-  if (!options.has(READY)) { console.log(`Ready column: the Status field has no "${READY}" option yet; add it in the project's settings to use it`); return; }
-  const moves = readyMoves(items);
+  if (!options.has(READY) && !options.has(AWAITING)) { console.log(`Ready column: the Status field has no "${READY}" or "${AWAITING}" option yet; add them in the project's settings to use them`); return; }
+  const moves = readyMoves(items, [READY, AWAITING].filter(c => options.has(c)));
   for (const m of moves) {
     run(`#${m.n}: ${m.from} -> ${m.to}`, ['project', 'item-edit', '--id', m.id, '--project-id', project.id, '--field-id', project.field.id, '--single-select-option-id', options.get(m.to)]);
     if (!dry) pause(250); // many edits at once trip GitHub's secondary rate limit
   }
-  const count = items.filter(i => (moves.find(m => m.id === i.id)?.to ?? i.status) === READY).length;
-  console.log(`Ready column: ${moves.length ? `${moves.length} card(s) moved, ` : ''}${count} ready for a sprint`);
+  const now = i => moves.find(m => m.id === i.id)?.to ?? i.status;
+  console.log(`Ready column: ${moves.length ? `${moves.length} card(s) moved, ` : ''}${items.filter(i => now(i) === READY).length} ready for a sprint, ${items.filter(i => now(i) === AWAITING).length} awaiting a decision`);
 }
 
 if (action === 'ready') {
