@@ -20,6 +20,11 @@
 //     open parent whose sub-issues are all closed (a merge closes sub-issues, never their
 //     parent). Run it after opening a PR and after a merge.
 //     Also assigns sub-issues from their parent (assign-down, below).
+//     Then the Ready column (ready, below).
+//   node .claude/skills/<prefix>-issues/work.mjs ready
+//     Moves every card a sprint would pick up (open, who:claude, no status: label, not a parent
+//     or the Inbox) from Todo to Ready, and every Ready card that stopped qualifying back to Todo.
+//     Needs a "Ready" option on the Status field, added by hand once; without it, says so.
 //   node .claude/skills/<prefix>-issues/work.mjs assign-down [65]
 //     Whoever a parent is assigned to owns its sub-issues: every open issue nobody is assigned to
 //     gets the assignees of the nearest assigned parent above it, at any depth (only under #65 if
@@ -28,6 +33,8 @@
 import { gh as ghRun } from './gh.mjs';
 
 import { REPO, REPO_NAME, OWNER, PROJECT } from './config.mjs';
+import { READY, readyMoves } from './ready-rules.mjs';
+const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const args = process.argv.slice(2);
 const [action, numberArg] = args;
 const opt = name => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : undefined; };
@@ -67,6 +74,46 @@ function assignDown(under) {
     changed += 1;
   }
   console.log(changed ? `${changed} sub-issue(s) assigned from their parent` : 'every sub-issue of an assigned parent is already assigned');
+}
+
+// The board's Ready column (#1372 in PTrainr): every card a sprint would pick up moves
+// there from Todo, and back to Todo once it is blocked, waiting on a person or a parent.
+// The Status field needs a "Ready" option, added once by hand in the project's settings
+// (rewriting the field's options through the API can clear every card's Status).
+function readyPass() {
+  const q = `query($o:String!,$n:Int!,$after:String){ user(login:$o){ projectV2(number:$n){ id
+    field(name:"Status"){ ... on ProjectV2SingleSelectField { id options { id name } } }
+    items(first:100, after:$after){ pageInfo { hasNextPage endCursor }
+      nodes { id isArchived fieldValueByName(name:"Status"){ ... on ProjectV2ItemFieldSingleSelectValue { name } }
+        content { ... on Issue { number state labels(first:30){ nodes { name } } subIssuesSummary { total completed } } } } } } } }`;
+  let after = null, project;
+  const items = [];
+  do {
+    const list = ['api', 'graphql', '-f', `query=${q}`, '-f', `o=${OWNER}`, '-F', `n=${PROJECT}`];
+    if (after) list.push('-f', `after=${after}`);
+    project = ghJson(list).data.user.projectV2;
+    for (const item of project.items.nodes) {
+      const c = item.content;
+      if (item.isArchived || !c?.number) continue;
+      items.push({ id: item.id, n: c.number, state: c.state, status: item.fieldValueByName?.name ?? null,
+        labels: c.labels.nodes.map(l => l.name), openSubIssues: (c.subIssuesSummary?.total || 0) - (c.subIssuesSummary?.completed || 0) });
+    }
+    after = project.items.pageInfo.hasNextPage ? project.items.pageInfo.endCursor : null;
+  } while (after);
+  const options = new Map(project.field.options.map(o => [o.name, o.id]));
+  if (!options.has(READY)) { console.log(`Ready column: the Status field has no "${READY}" option yet; add it in the project's settings to use it`); return; }
+  const moves = readyMoves(items);
+  for (const m of moves) {
+    run(`#${m.n}: ${m.from} -> ${m.to}`, ['project', 'item-edit', '--id', m.id, '--project-id', project.id, '--field-id', project.field.id, '--single-select-option-id', options.get(m.to)]);
+    if (!dry) pause(250); // many edits at once trip GitHub's secondary rate limit
+  }
+  const count = items.filter(i => (moves.find(m => m.id === i.id)?.to ?? i.status) === READY).length;
+  console.log(`Ready column: ${moves.length ? `${moves.length} card(s) moved, ` : ''}${count} ready for a sprint`);
+}
+
+if (action === 'ready') {
+  readyPass();
+  process.exit(0);
 }
 
 if (action === 'assign-down') {
@@ -113,6 +160,7 @@ if (action === 'tidy') {
   } while (pAfter);
   if (closedParents) console.log(`${closedParents} parent(s) closed; run tidy again to move their cards to Done`);
   archiveFinishedFamilies();
+  try { readyPass(); } catch (e) { console.log(`(the Ready column was not updated: ${String(e.message).split('\n')[0]})`); }
   process.exit(0);
 }
 
@@ -148,7 +196,7 @@ function archiveFinishedFamilies() {
 // so every sprint handoff stopped here with the usage line).
 export const ISSUE_ACTIONS = ['start', 'review', 'done', 'handoff'];
 if (!ISSUE_ACTIONS.includes(action) || !Number.isInteger(number)) {
-  console.error('usage: work.mjs start <issue> [--to <login>] | review <issue> --note "…" | done <issue> --note "…" | handoff <issue> --note "…" | tidy | assign-down [issue]  [--dry]');
+  console.error('usage: work.mjs start <issue> [--to <login>] | review <issue> --note "…" | done <issue> --note "…" | handoff <issue> --note "…" | tidy | ready | assign-down [issue]  [--dry]');
   process.exit(1);
 }
 
