@@ -27,8 +27,8 @@
 //     step is a person's decision (status:needs-decision, or a type:decision Claude prepared) to
 //     Awaiting decision, and a card that stopped qualifying back to Todo. Uses the Status
 //     options "Ready" and "Awaiting decision" the board has (added by hand once); none: says so.
-//     A decision someone answered ("Decided …" from the owner or a collaborator) is not
-//     Awaiting decision; one answered with nothing building it is named, to log its build.
+//     A decision someone answered ("Decided …" from the owner or a collaborator) loses its
+//     waiting label (status:needs-decision / status:claude-part-done) and goes to Ready.
 //     An open parent whose sub-issues are all In Review (or closed) moves to In Review.
 //   node .claude/skills/<prefix>-issues/work.mjs assign-down [65]
 //     Whoever a parent is assigned to owns its sub-issues: every open issue nobody is assigned to
@@ -38,7 +38,7 @@
 import { gh as ghRun } from './gh.mjs';
 
 import { REPO, REPO_NAME, OWNER, PROJECT } from './config.mjs';
-import { READY, AWAITING, readyMoves, isDecided, decidedUnbuilt, parentReviewMoves } from './ready-rules.mjs';
+import { READY, AWAITING, readyMoves, isDecided, answeredLabels, parentReviewMoves } from './ready-rules.mjs';
 const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const args = process.argv.slice(2);
 const [action, numberArg] = args;
@@ -117,8 +117,13 @@ function readyPass() {
       if (!dry) { byNumber.get(m.n).status = 'In Review'; pause(250); }
     }
   }
-  const unbuilt = decidedUnbuilt(items);
-  if (unbuilt.length) console.log(`Decided, with nothing building it yet (log its build as a sub-issue, or move it on): ${unbuilt.map(n => `#${n}`).join(', ')}`);
+  // Answered decisions are ready to work on: their waiting label comes off.
+  for (const item of items) {
+    const drop = answeredLabels(item);
+    if (!drop.length) continue;
+    run(`#${item.n}: decided, so ${drop.join(' and ')} off`, ['issue', 'edit', String(item.n), '--repo', REPO, ...drop.flatMap(l => ['--remove-label', l])]);
+    item.labels = item.labels.filter(l => !drop.includes(l));
+  }
   if (!options.has(READY) && !options.has(AWAITING)) { console.log(`Ready column: the Status field has no "${READY}" or "${AWAITING}" option yet; add them in the project's settings to use them`); return; }
   const moves = readyMoves(items, [READY, AWAITING].filter(c => options.has(c)));
   for (const m of moves) {

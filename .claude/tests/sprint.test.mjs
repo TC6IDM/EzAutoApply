@@ -536,7 +536,7 @@ test('record: an entry finished before the PR existed takes the PR number on res
 });
 
 // The board's Ready and Awaiting decision columns (PTrainr #1372).
-import { isReady, awaitsDecision, readyMoves, isDecided, decidedUnbuilt, parentReviewMoves, READY, AWAITING } from '../skills/ezaa-issues/ready-rules.mjs';
+import { isReady, awaitsDecision, readyMoves, isDecided, answeredLabels, parentReviewMoves, READY, AWAITING } from '../skills/ezaa-issues/ready-rules.mjs';
 
 test('Ready holds exactly what a keep-going sprint would take', () => {
   const labelSets = [
@@ -584,7 +584,7 @@ test('readyMoves fills both columns, empties them of what stopped qualifying, an
   assert.deepEqual(readyMoves(items, [READY]).map(m => [m.n, m.to]), [[1, READY], [2, READY], [3, 'Todo'], [8, 'Todo'], [9, READY]]);
 });
 
-test('an answered decision is not Awaiting decision (claude-workflow#18)', () => {
+test('an answered decision goes to Ready, not Awaiting decision (claude-workflow#18)', () => {
   const prepared = ['who:you', 'type:decision', 'status:claude-part-done'];
   assert.equal(awaitsDecision({ labels: prepared, decided: true }, AWAITING), false);
   assert.equal(isDecided([{ body: '**Decided on PR #985 (owner): A.** Built in #990.', authorAssociation: 'OWNER' }]), true);
@@ -595,9 +595,18 @@ test('an answered decision is not Awaiting decision (claude-workflow#18)', () =>
     { id: 'a', n: 1, state: 'OPEN', status: AWAITING, labels: prepared, decided: true },
     { id: 'b', n: 2, state: 'OPEN', status: AWAITING, labels: prepared },
     { id: 'c', n: 3, state: 'OPEN', status: 'Todo', labels: prepared, decided: true, openSubIssues: 1 },
+    { id: 'd', n: 4, state: 'OPEN', status: AWAITING, labels: ['who:you', 'status:needs-decision'], decided: true },
+    { id: 'e', n: 5, state: 'OPEN', status: 'Todo', labels: ['who:you', 'status:claude-part-done'], decided: true },
+    { id: 'f', n: 6, state: 'OPEN', status: 'In Progress', labels: prepared, decided: true },
   ];
-  assert.deepEqual(readyMoves(items).map(m => [m.n, m.to]), [[1, 'Todo']]);
-  assert.deepEqual(decidedUnbuilt(items), [1], 'decided with no build is named; one with its build under it is not');
+  assert.deepEqual(items.map(i => answeredLabels(i)), [['status:claude-part-done'], [], [], ['status:needs-decision'], [], []],
+    'a real-world step keeps its label; a decision with its build under it, or work in hand, is left alone');
+  const after = items.map(i => ({ ...i, labels: i.labels.filter(l => !answeredLabels(i).includes(l)) }));
+  assert.deepEqual(readyMoves(after).map(m => [m.n, m.to]), [[1, READY], [4, READY]]);
+  for (const i of [after[0], after[3]]) {
+    const t = takeable({ labels: i.labels, assignees: [] }, 'Todo', { me: 'me', keepGoing: true, greedy: true });
+    assert.notEqual(t.tier, null, `#${i.n}: Ready means a sprint takes it`);
+  }
 });
 
 test('a parent whose sub-issues are all In Review (or closed) is In Review too', () => {

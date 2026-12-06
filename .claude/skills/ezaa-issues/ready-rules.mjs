@@ -10,7 +10,8 @@
 // (status:claude-part-done). Only issues nothing else blocks, and only while
 // nobody has answered (claude-workflow#18, the owner 2026-12-06: the column is
 // for what really waits on a choice): a comment from the owner or a
-// collaborator that starts "Decided" takes it out (`decided`).
+// collaborator that starts "Decided" takes it out (`decided`), and `ready`
+// takes its waiting label off so it goes to Ready (`answeredLabels`).
 // In Review for parents: an open parent whose every sub-issue is In Review or
 // closed, at least one still open, is In Review too (the owner, 2026-12-06).
 // Cards move between Todo and these two; In Progress, In Review and Done are never touched.
@@ -67,14 +68,19 @@ export function readyMoves(items, columns = [READY, AWAITING]) {
 }
 
 /**
- * Decisions answered with nothing building them yet: decided, open, no open
- * sub-issue, not past Todo. `ready` names them, so their build gets logged
- * (as a sub-issue, which then carries the decision) instead of the card waiting
- * in a column that says it needs a choice.
+ * An answered decision is ready to work on (the owner, 2026-12-06): once a
+ * "Decided" comment is on it, the labels that said it waited on a person come
+ * off (status:needs-decision, and status:claude-part-done on a type:decision),
+ * so it goes to Ready and a keep-going sprint takes it and builds it. Only an
+ * open, movable card with no open sub-issue (a decision whose build was logged
+ * under it is a parent; its sub-issues are what is Ready). The labels to drop.
  */
-export function decidedUnbuilt(items) {
-  return items.filter(i => i.decided && i.state === 'OPEN' && !(i.openSubIssues > 0) && MOVABLE.has(i.status)
-    && (i.labels || []).some(l => l === 'type:decision' || l === 'status:needs-decision')).map(i => i.n);
+export function answeredLabels({ state = 'OPEN', labels = [], openSubIssues = 0, decided = false, status = null } = {}) {
+  if (!decided || state !== 'OPEN' || openSubIssues > 0 || !MOVABLE.has(status)) return [];
+  const drop = [];
+  if (labels.includes('status:needs-decision')) drop.push('status:needs-decision');
+  if (labels.includes('type:decision') && labels.includes('status:claude-part-done')) drop.push('status:claude-part-done');
+  return drop;
 }
 
 /**
