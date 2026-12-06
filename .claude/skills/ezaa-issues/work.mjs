@@ -27,6 +27,9 @@
 //     step is a person's decision (status:needs-decision, or a type:decision Claude prepared) to
 //     Awaiting decision, and a card that stopped qualifying back to Todo. Uses the Status
 //     options "Ready" and "Awaiting decision" the board has (added by hand once); none: says so.
+//     A decision someone answered ("Decided …" from the owner or a collaborator) loses its
+//     waiting label (status:needs-decision / status:claude-part-done) and goes to Ready.
+//     An open parent whose sub-issues are all In Review (or closed) moves to In Review.
 //   node .claude/skills/<prefix>-issues/work.mjs assign-down [65]
 //     Whoever a parent is assigned to owns its sub-issues: every open issue nobody is assigned to
 //     gets the assignees of the nearest assigned parent above it, at any depth (only under #65 if
@@ -35,7 +38,7 @@
 import { gh as ghRun } from './gh.mjs';
 
 import { REPO, REPO_NAME, OWNER, PROJECT } from './config.mjs';
-import { READY, AWAITING, readyMoves } from './ready-rules.mjs';
+import { READY, AWAITING, readyMoves, isDecided, answeredLabels, parentReviewMoves } from './ready-rules.mjs';
 const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const args = process.argv.slice(2);
 const [action, numberArg] = args;
@@ -88,7 +91,8 @@ function readyPass() {
     field(name:"Status"){ ... on ProjectV2SingleSelectField { id options { id name } } }
     items(first:100, after:$after){ pageInfo { hasNextPage endCursor }
       nodes { id isArchived fieldValueByName(name:"Status"){ ... on ProjectV2ItemFieldSingleSelectValue { name } }
-        content { ... on Issue { number state labels(first:30){ nodes { name } } subIssuesSummary { total completed } issueDependenciesSummary { blockedBy } } } } } } } }`;
+        content { ... on Issue { number state labels(first:30){ nodes { name } } subIssuesSummary { total completed } issueDependenciesSummary { blockedBy }
+          subIssues(first:50){ nodes { number state } } comments(last:20){ nodes { body authorAssociation } } } } } } } } }`;
   let after = null, project;
   const items = [];
   do {
@@ -99,11 +103,27 @@ function readyPass() {
       const c = item.content;
       if (item.isArchived || !c?.number) continue;
       items.push({ id: item.id, n: c.number, state: c.state, status: item.fieldValueByName?.name ?? null,
-        labels: c.labels.nodes.map(l => l.name), openSubIssues: (c.subIssuesSummary?.total || 0) - (c.subIssuesSummary?.completed || 0), openBlockers: c.issueDependenciesSummary?.blockedBy || 0 });
+        labels: c.labels.nodes.map(l => l.name), openSubIssues: (c.subIssuesSummary?.total || 0) - (c.subIssuesSummary?.completed || 0), openBlockers: c.issueDependenciesSummary?.blockedBy || 0,
+        subIssues: (c.subIssues?.nodes || []).map(s => ({ n: s.number, state: s.state })), decided: isDecided(c.comments?.nodes || []) });
     }
     after = project.items.pageInfo.hasNextPage ? project.items.pageInfo.endCursor : null;
   } while (after);
   const options = new Map(project.field.options.map(o => [o.name, o.id]));
+  // Parents whose work is all In Review go there too (the owner, 2026-12-06).
+  const byNumber = new Map(items.map(i => [i.n, i]));
+  if (options.has('In Review')) {
+    for (const m of parentReviewMoves(items, n => byNumber.get(n)?.status ?? null)) {
+      run(`#${m.n}: ${m.from} -> In Review (every sub-issue is In Review or closed)`, ['project', 'item-edit', '--id', m.id, '--project-id', project.id, '--field-id', project.field.id, '--single-select-option-id', options.get('In Review')]);
+      if (!dry) { byNumber.get(m.n).status = 'In Review'; pause(250); }
+    }
+  }
+  // Answered decisions are ready to work on: their waiting label comes off.
+  for (const item of items) {
+    const drop = answeredLabels(item);
+    if (!drop.length) continue;
+    run(`#${item.n}: decided, so ${drop.join(' and ')} off`, ['issue', 'edit', String(item.n), '--repo', REPO, ...drop.flatMap(l => ['--remove-label', l])]);
+    item.labels = item.labels.filter(l => !drop.includes(l));
+  }
   if (!options.has(READY) && !options.has(AWAITING)) { console.log(`Ready column: the Status field has no "${READY}" or "${AWAITING}" option yet; add them in the project's settings to use them`); return; }
   const moves = readyMoves(items, [READY, AWAITING].filter(c => options.has(c)));
   for (const m of moves) {

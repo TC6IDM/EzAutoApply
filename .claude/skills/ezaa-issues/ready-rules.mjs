@@ -7,7 +7,13 @@
 // sprint takes Claude's part of shared and owner issues too.
 // Awaiting decision: not Ready, and the next step is a person's decision:
 // status:needs-decision, or a type:decision whose options Claude has prepared
-// (status:claude-part-done). Only issues nothing else blocks.
+// (status:claude-part-done). Only issues nothing else blocks, and only while
+// nobody has answered (claude-workflow#18, the owner 2026-12-06: the column is
+// for what really waits on a choice): a comment from the owner or a
+// collaborator that starts "Decided" takes it out (`decided`), and `ready`
+// takes its waiting label off so it goes to Ready (`answeredLabels`).
+// In Review for parents: an open parent whose every sub-issue is In Review or
+// closed, at least one still open, is In Review too (the owner, 2026-12-06).
 // Cards move between Todo and these two; In Progress, In Review and Done are never touched.
 
 export const READY = 'Ready';
@@ -23,9 +29,14 @@ export function isReady({ state = 'OPEN', labels = [], openSubIssues = 0, openBl
   return openBlockers === 0;
 }
 
+/** A comment that records the answer: "Decided …" (or "**Decided …"), by the owner or a collaborator. */
+export const DECIDED_LINE = /^\s*(?:\*\*)?Decided\b/i;
+const ANSWERERS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+export const isDecided = (comments = []) => comments.some(c => ANSWERERS.has(c.authorAssociation) && DECIDED_LINE.test(c.body || ''));
+
 /** Is the next step a person's decision (and nothing else in the way)? */
-export function awaitsDecision({ state = 'OPEN', labels = [], openSubIssues = 0, openBlockers = 0 } = {}, status = null) {
-  if (state !== 'OPEN' || !MOVABLE.has(status) || openBlockers > 0) return false;
+export function awaitsDecision({ state = 'OPEN', labels = [], openSubIssues = 0, openBlockers = 0, decided = false } = {}, status = null) {
+  if (state !== 'OPEN' || !MOVABLE.has(status) || openBlockers > 0 || decided) return false;
   if (parentOrNotWork({ labels, openSubIssues })) return false;
   if (['status:blocked', 'status:needs-plan-update', 'status:dashboard'].some(l => labels.includes(l))) return false;
   return labels.includes('status:needs-decision') || (labels.includes('type:decision') && labels.includes('status:claude-part-done'));
@@ -52,6 +63,41 @@ export function readyMoves(items, columns = [READY, AWAITING]) {
     const from = item.status || 'no column';
     if (to === 'Todo' && (!item.status || item.status === 'Todo')) continue;
     if (to !== item.status) moves.push({ n: item.n, id: item.id, from, to });
+  }
+  return moves;
+}
+
+/**
+ * An answered decision is ready to work on (the owner, 2026-12-06): once a
+ * "Decided" comment is on it, the labels that said it waited on a person come
+ * off (status:needs-decision, and status:claude-part-done on a type:decision),
+ * so it goes to Ready and a keep-going sprint takes it and builds it. Only an
+ * open, movable card with no open sub-issue (a decision whose build was logged
+ * under it is a parent; its sub-issues are what is Ready). The labels to drop.
+ */
+export function answeredLabels({ state = 'OPEN', labels = [], openSubIssues = 0, decided = false, status = null } = {}) {
+  if (!decided || state !== 'OPEN' || openSubIssues > 0 || !MOVABLE.has(status)) return [];
+  const drop = [];
+  if (labels.includes('status:needs-decision')) drop.push('status:needs-decision');
+  if (labels.includes('type:decision') && labels.includes('status:claude-part-done')) drop.push('status:claude-part-done');
+  return drop;
+}
+
+/**
+ * Parents whose work is all In Review (the owner, 2026-12-06): an open parent
+ * whose every sub-issue is In Review or closed, with at least one still open,
+ * moves to In Review; the merge closing the last one closes it (tidy). Never
+ * from Done. `subIssues` is [{ n, state }]; a sub-issue's column comes from
+ * `statusOf(n)` (null when it has no card). [{ n, id, from, to }]
+ */
+export function parentReviewMoves(items, statusOf) {
+  const moves = [];
+  for (const item of items) {
+    const kids = item.subIssues || [];
+    if (item.state !== 'OPEN' || !kids.length || item.status === 'In Review' || item.status === 'Done') continue;
+    if ((item.labels || []).includes('inbox')) continue;
+    const open = kids.filter(k => k.state === 'OPEN');
+    if (open.length && open.every(k => statusOf(k.n) === 'In Review')) moves.push({ n: item.n, id: item.id, from: item.status || 'no column', to: 'In Review' });
   }
   return moves;
 }
