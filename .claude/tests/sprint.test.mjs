@@ -536,7 +536,7 @@ test('record: an entry finished before the PR existed takes the PR number on res
 });
 
 // The board's Ready and Awaiting decision columns (PTrainr #1372).
-import { isReady, awaitsDecision, readyMoves, READY, AWAITING } from '../skills/ezaa-issues/ready-rules.mjs';
+import { isReady, awaitsDecision, readyMoves, isDecided, decidedUnbuilt, parentReviewMoves, READY, AWAITING } from '../skills/ezaa-issues/ready-rules.mjs';
 
 test('Ready holds exactly what a keep-going sprint would take', () => {
   const labelSets = [
@@ -582,4 +582,37 @@ test('readyMoves fills both columns, empties them of what stopped qualifying, an
   assert.deepEqual(readyMoves(items).map(m => [m.n, m.to]), [[1, READY], [2, READY], [3, 'Todo'], [7, AWAITING], [8, 'Todo'], [9, READY]]);
   // A board with only Ready: decisions stay on Todo.
   assert.deepEqual(readyMoves(items, [READY]).map(m => [m.n, m.to]), [[1, READY], [2, READY], [3, 'Todo'], [8, 'Todo'], [9, READY]]);
+});
+
+test('an answered decision is not Awaiting decision (claude-workflow#18)', () => {
+  const prepared = ['who:you', 'type:decision', 'status:claude-part-done'];
+  assert.equal(awaitsDecision({ labels: prepared, decided: true }, AWAITING), false);
+  assert.equal(isDecided([{ body: '**Decided on PR #985 (owner): A.** Built in #990.', authorAssociation: 'OWNER' }]), true);
+  assert.equal(isDecided([{ body: 'Decided (maintainer, 2026-12-04): A.', authorAssociation: 'COLLABORATOR' }]), true);
+  assert.equal(isDecided([{ body: 'Decided: A, please', authorAssociation: 'NONE' }]), false, 'only someone with write access answers');
+  assert.equal(isDecided([{ body: "Claude's part is done; the rest waits until it is decided.", authorAssociation: 'OWNER' }]), false, 'the line must start with Decided');
+  const items = [
+    { id: 'a', n: 1, state: 'OPEN', status: AWAITING, labels: prepared, decided: true },
+    { id: 'b', n: 2, state: 'OPEN', status: AWAITING, labels: prepared },
+    { id: 'c', n: 3, state: 'OPEN', status: 'Todo', labels: prepared, decided: true, openSubIssues: 1 },
+  ];
+  assert.deepEqual(readyMoves(items).map(m => [m.n, m.to]), [[1, 'Todo']]);
+  assert.deepEqual(decidedUnbuilt(items), [1], 'decided with no build is named; one with its build under it is not');
+});
+
+test('a parent whose sub-issues are all In Review (or closed) is In Review too', () => {
+  const status = { 11: 'In Review', 12: 'In Review', 13: 'Todo', 14: null };
+  const statusOf = n => status[n] ?? null;
+  const items = [
+    { id: 'p1', n: 1, state: 'OPEN', status: 'Todo', subIssues: [{ n: 11, state: 'OPEN' }, { n: 12, state: 'OPEN' }] },
+    { id: 'p2', n: 2, state: 'OPEN', status: 'In Progress', subIssues: [{ n: 11, state: 'OPEN' }, { n: 15, state: 'CLOSED' }] },
+    { id: 'p3', n: 3, state: 'OPEN', status: 'Todo', subIssues: [{ n: 11, state: 'OPEN' }, { n: 13, state: 'OPEN' }] },
+    { id: 'p4', n: 4, state: 'OPEN', status: 'Todo', subIssues: [{ n: 15, state: 'CLOSED' }] },
+    { id: 'p5', n: 5, state: 'OPEN', status: 'In Review', subIssues: [{ n: 11, state: 'OPEN' }] },
+    { id: 'p6', n: 6, state: 'OPEN', status: 'Todo', subIssues: [{ n: 14, state: 'OPEN' }] },
+    { id: 'p7', n: 7, state: 'OPEN', status: 'Done', subIssues: [{ n: 11, state: 'OPEN' }] },
+    { id: 'p8', n: 8, state: 'OPEN', status: 'Todo', subIssues: [] },
+  ];
+  assert.deepEqual(parentReviewMoves(items, statusOf).map(m => [m.n, m.from, m.to]), [[1, 'Todo', 'In Review'], [2, 'In Progress', 'In Review']],
+    'all open kids In Review moves it; a kid still to do, no card, or all closed (tidy closes those) does not');
 });

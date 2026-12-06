@@ -1,9 +1,9 @@
 {
-  "version": "0.16.0",
-  "commit": "6c07fb1",
+  "version": "0.17.0",
+  "commit": "6a6764f",
   "prefix": "ezaa",
   "design": false,
-  "syncedAt": "2026-12-05",
+  "syncedAt": "2026-12-06",
   "files": {
     ".claude/skills/ezaa-issues/board-plan.mjs": "6bda36b647ed40f3",
     ".claude/skills/ezaa-issues/bootstrap.mjs": "f50b403e6934fcb5",
@@ -11,10 +11,10 @@
     ".claude/skills/ezaa-issues/gh.mjs": "f7b650bb52d05bf3",
     ".claude/skills/ezaa-issues/inbox-rules.mjs": "7224aa39bc0ed416",
     ".claude/skills/ezaa-issues/inbox.mjs": "e1060287dd43e3cf",
-    ".claude/skills/ezaa-issues/ready-rules.mjs": "cf5974c8b59be328",
+    ".claude/skills/ezaa-issues/ready-rules.mjs": "1ffa7c74d6b5229c",
     ".claude/skills/ezaa-issues/sync-board.mjs": "6b792d88134972f3",
     ".claude/skills/ezaa-issues/watch-video.mjs": "64e01f6bf06a347d",
-    ".claude/skills/ezaa-issues/work.mjs": "16221076d04d7025",
+    ".claude/skills/ezaa-issues/work.mjs": "e936a096f8686730",
     ".claude/skills/ezaa-sprint/keep-awake.mjs": "e3f60843ec18e2a4",
     ".claude/skills/ezaa-sprint/sprint.mjs": "d02e97266202b300",
     ".claude/skills/ezaa-sprint/verdict.mjs": "ba8bc90e0a78c3cf",
@@ -27,12 +27,12 @@
     ".claude/tests/guard.test.mjs": "228bf76cb9cdf406",
     ".claude/tests/inbox.test.mjs": "93913e79bd95941f",
     ".claude/tests/permission.test.mjs": "dbd0ddfdd1985532",
-    ".claude/tests/sprint.test.mjs": "e8b0c4cf10e7c58d",
+    ".claude/tests/sprint.test.mjs": "12400ea39f1683a0",
     ".claude/skills/ezaa-sprint/repo.mjs": "47ac34a692ca3420",
     ".claude/hooks/repo.mjs": "5c47592db3c79247",
-    ".claude/skills/ezaa-issues/SKILL.md": "a7e935b22bff49c4",
-    ".claude/skills/ezaa-sprint/SKILL.md": "ba3c2b3e2be07f66",
+    ".claude/skills/ezaa-issues/SKILL.md": "654b13128bac86cc",
+    ".claude/skills/ezaa-sprint/SKILL.md": "e7fc4b706a71f37a",
     ".claude/skills/ezaa-workflow-sync/SKILL.md": "a237026679ac5927",
-    ".claude/skills/ezaa-untangle/SKILL.md": "0724c7f535515b88"
+    ".claude/skills/ezaa-untangle/SKILL.md": "0cd1f99a71c3d3c9"
   }
 }
