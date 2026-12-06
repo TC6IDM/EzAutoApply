@@ -104,4 +104,17 @@ for (const it of issues) {
   console.log(`#${created[it.key]} ${it.key}: cross-references numbered`);
   await sleep(1500);
 }
+// ---- Ready ----
+// What a sprint can take goes to the board's Ready column now, not at the next tidy
+// (work.mjs ready N decides; a parent, a status: label or a blocker keeps it on Todo).
+if (!dry) {
+  const work = new URL('./work.mjs', import.meta.url);
+  const { execFileSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  for (const it of issues) {
+    try { console.log(execFileSync(process.execPath, [fileURLToPath(work), 'ready', String(created[it.key])], { encoding: 'utf8' }).trim().split('\n').slice(1).join('; ')); }
+    catch (e) { console.log(`#${created[it.key]}: could not set its column (${String(e.message).split('\n')[0]}); work.mjs ready ${created[it.key]} later`); }
+    await sleep(500);
+  }
+}
 console.log('done', Object.keys(created).length);

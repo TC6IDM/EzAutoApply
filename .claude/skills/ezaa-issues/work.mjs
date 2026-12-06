@@ -30,6 +30,10 @@
 //     A decision someone answered ("Decided …" from the owner or a collaborator) loses its
 //     waiting label (status:needs-decision / status:claude-part-done) and goes to Ready.
 //     An open parent whose sub-issues are all In Review (or closed) moves to In Review.
+//   node .claude/skills/<prefix>-issues/work.mjs ready 65
+//     Only that issue, with no pass over the board: to Ready when a sprint can take it. A new
+//     issue goes there at once (create-issues.mjs runs it), not at the next tidy. --release: a
+//     sprint skipped it, so an In Progress card goes back to Ready (or Todo) too.
 //   node .claude/skills/<prefix>-issues/work.mjs assign-down [65]
 //     Whoever a parent is assigned to owns its sub-issues: every open issue nobody is assigned to
 //     gets the assignees of the nearest assigned parent above it, at any depth (only under #65 if
@@ -38,7 +42,7 @@
 import { gh as ghRun } from './gh.mjs';
 
 import { REPO, REPO_NAME, OWNER, PROJECT } from './config.mjs';
-import { READY, AWAITING, readyMoves, isDecided, answeredLabels, parentReviewMoves } from './ready-rules.mjs';
+import { READY, AWAITING, readyMoves, isDecided, answeredLabels, parentReviewMoves, isReady } from './ready-rules.mjs';
 const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const args = process.argv.slice(2);
 const [action, numberArg] = args;
@@ -134,7 +138,7 @@ function readyPass() {
   console.log(`Ready column: ${moves.length ? `${moves.length} card(s) moved, ` : ''}${items.filter(i => now(i) === READY).length} ready for a sprint, ${items.filter(i => now(i) === AWAITING).length} awaiting a decision`);
 }
 
-if (action === 'ready') {
+if (action === 'ready' && !Number.isInteger(number)) {
   readyPass();
   process.exit(0);
 }
@@ -217,7 +221,7 @@ function archiveFinishedFamilies() {
 
 // Every action handled below the issue lookup (claude-workflow#5: handoff was missing,
 // so every sprint handoff stopped here with the usage line).
-export const ISSUE_ACTIONS = ['start', 'review', 'done', 'handoff'];
+export const ISSUE_ACTIONS = ['start', 'review', 'done', 'handoff', 'ready'];
 if (!ISSUE_ACTIONS.includes(action) || !Number.isInteger(number)) {
   console.error('usage: work.mjs start <issue> [--to <login>] | review <issue> --note "…" | done <issue> --note "…" | handoff <issue> --note "…" | tidy | ready | assign-down [issue]  [--dry]');
   process.exit(1);
@@ -242,6 +246,7 @@ function setStatus(name) {
   // (an archived card can't be edited).
   if (item.isArchived) run('board: unarchive', ['project', 'item-archive', PROJECT, '--owner', OWNER, '--id', item.id, '--undo']);
   const option = field.options.find(o => o.name === name);
+  if (!option) { console.log(`board: no "${name}" column; add it in the project's settings to use it`); return; }
   run(`board: ${name}`, ['project', 'item-edit', '--id', item.id, '--project-id', project.id, '--field-id', field.id, '--single-select-option-id', option.id]);
 }
 
@@ -266,6 +271,19 @@ if (action === 'start') {
   if (issue.state !== 'OPEN') run('reopen', ['issue', 'reopen', String(number), '--repo', REPO]);
   run('comment', ['issue', 'comment', String(number), '--repo', REPO, '--body', `**Done, waiting for the merge.** ${note}`]);
   setStatus('In Review');
+} else if (action === 'ready') {
+  const q = `query($o:String!,$r:String!,$i:Int!){ repository(owner:$o,name:$r){ issue(number:$i){ state labels(first:30){ nodes { name } }
+    subIssuesSummary { total completed } issueDependenciesSummary { blockedBy }
+    projectItems(first:10){ nodes { project { number } fieldValueByName(name:"Status"){ ... on ProjectV2ItemFieldSingleSelectValue { name } } } } } } }`;
+  const c = ghJson(['api', 'graphql', '-f', `query=${q}`, '-f', `o=${OWNER}`, '-f', `r=${REPO_NAME}`, '-F', `i=${number}`]).data.repository.issue;
+  const status = c.projectItems.nodes.find(n => String(n.project.number) === PROJECT)?.fieldValueByName?.name ?? null;
+  const item = { state: c.state, labels: c.labels.nodes.map(l => l.name), openSubIssues: (c.subIssuesSummary?.total || 0) - (c.subIssuesSummary?.completed || 0), openBlockers: c.issueDependenciesSummary?.blockedBy || 0 };
+  // --release: a sprint let go of it (skip), so In Progress no longer holds it.
+  const from = args.includes('--release') && status === 'In Progress' ? null : status;
+  if (status === READY) console.log(`#${number}: on ${READY} already`);
+  else if (isReady(item, from)) setStatus(READY);
+  else if (from !== status) setStatus('Todo');
+  else console.log(`#${number} stays on ${status ?? 'no column'}: not something a sprint can take now (a parent, the Inbox, a status: label, a blocker, or a column a person moved it to)`);
 } else {
   const note = opt('note');
   if (!note) { console.error('done needs --note "what changed and where"'); process.exit(1); }
