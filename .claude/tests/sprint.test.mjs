@@ -625,3 +625,13 @@ test('a parent whose sub-issues are all In Review (or closed) is In Review too',
   assert.deepEqual(parentReviewMoves(items, statusOf).map(m => [m.n, m.from, m.to]), [[1, 'Todo', 'In Review'], [2, 'In Progress', 'In Review']],
     'all open kids In Review moves it; a kid still to do, no card, or all closed (tidy closes those) does not');
 });
+
+test("work.mjs's GraphQL queries close every brace they open (a missing one fails only against GitHub)", () => {
+  const src = readSource(new URL('../skills/ezaa-issues/work.mjs', import.meta.url), 'utf8');
+  const queries = [...src.matchAll(/`(query[\s\S]*?)`/g)].map(m => m[1]);
+  assert.ok(queries.length >= 4);
+  for (const q of queries) {
+    const bare = q.replace(/\$\{[^}]*\}/g, '');
+    assert.equal((bare.match(/\{/g) || []).length, (bare.match(/\}/g) || []).length, q.slice(0, 80));
+  }
+});

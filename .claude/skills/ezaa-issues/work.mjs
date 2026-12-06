@@ -92,7 +92,7 @@ function readyPass() {
     items(first:100, after:$after){ pageInfo { hasNextPage endCursor }
       nodes { id isArchived fieldValueByName(name:"Status"){ ... on ProjectV2ItemFieldSingleSelectValue { name } }
         content { ... on Issue { number state labels(first:30){ nodes { name } } subIssuesSummary { total completed } issueDependenciesSummary { blockedBy }
-          subIssues(first:50){ nodes { number state } } comments(last:20){ nodes { body authorAssociation } } } } } } } }`;
+          subIssues(first:50){ nodes { number state } } comments(last:20){ nodes { body authorAssociation } } } } } } } } }`;
   let after = null, project;
   const items = [];
   do {
