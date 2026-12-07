@@ -451,14 +451,16 @@ const whoAmI = () => sh('gh', ['api', 'user', '--jq', '.login']);
 // Every open issue with its parent and assignees, to answer "is this under someone else's work?"
 function openTree() {
   const q = `query($after:String){ repository(owner:"${OWNER}", name:"${REPO_NAME}"){ issues(states:OPEN, first:100, after:$after){
-    pageInfo { hasNextPage endCursor } nodes { number parent { number } assignees(first:10){ nodes { login } } } } } }`;
+    pageInfo { hasNextPage endCursor } nodes { number parent { number } assignees(first:10){ nodes { login } }
+      subIssuesSummary { total completed } issueDependenciesSummary { blockedBy } } } } }`;
   const tree = new Map();
   let after = null;
   do {
     const list = ['api', 'graphql', '-f', `query=${q}`];
     if (after) list.push('-f', `after=${after}`);
     const page = JSON.parse(sh('gh', list)).data.repository.issues;
-    for (const n of page.nodes) tree.set(n.number, { parent: n.parent?.number ?? null, assignees: n.assignees.nodes.map(a => a.login) });
+    for (const n of page.nodes) tree.set(n.number, { parent: n.parent?.number ?? null, assignees: n.assignees.nodes.map(a => a.login),
+      openSubIssues: (n.subIssuesSummary?.total || 0) - (n.subIssuesSummary?.completed || 0), openBlockers: n.issueDependenciesSummary?.blockedBy || 0 });
     after = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
   } while (after);
   return tree;
@@ -538,7 +540,9 @@ function candidates(s, mine, tree, avoid) {
   const out = [];
   for (const i of list) {
     if (passed.has(i.number)) continue;
-    const issue = { labels: i.labels.map(l => l.name), assignees: i.assignees.map(a => a.login) };
+    // Parents and blocked issues are left out as the board's Ready column leaves them (claude-workflow#19).
+    const facts = tree.get(i.number) || {};
+    const issue = { labels: i.labels.map(l => l.name), assignees: i.assignees.map(a => a.login), openSubIssues: facts.openSubIssues || 0, openBlockers: facts.openBlockers || 0 };
     const t = takeable(issue, columns.get(i.number) ?? null, { me, also: s?.takeFrom || [], mine, keepGoing: Boolean(s?.keepGoing), greedy });
     if (t.tier === null) { left.push(t.why); continue; }
     // Yours and unassigned: never under someone else's parent. Greedy tiers: only the avoid list.
@@ -1051,7 +1055,7 @@ if (action === 'next') {
 
 // `handoff N --why "…"` (claude-workflow#3): Claude's part of a shared or owner's issue is
 // done and the rest needs a person. Pushes what was committed for it (no Fixes line: it stays
-// open), labels it so no sprint takes it again, comments, card back to Todo.
+// open), labels it so no sprint takes it again, comments, card to Awaiting decision or Todo.
 if (action === 'handoff') {
   const n = Number(String(args[1] || '').replace('#', ''));
   const why = opt('why');

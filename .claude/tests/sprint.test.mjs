@@ -536,7 +536,7 @@ test('record: an entry finished before the PR existed takes the PR number on res
 });
 
 // The board's Ready and Awaiting decision columns (PTrainr #1372).
-import { isReady, awaitsDecision, readyMoves, isDecided, answeredLabels, parentReviewMoves, READY, AWAITING } from '../skills/ezaa-issues/ready-rules.mjs';
+import { isReady, awaitsDecision, readyMoves, isDecided, answeredLabels, parentReviewMoves, columnFor, READY, AWAITING } from '../skills/ezaa-issues/ready-rules.mjs';
 
 test('Ready holds exactly what a keep-going sprint would take', () => {
   const labelSets = [
@@ -549,6 +549,21 @@ test('Ready holds exactly what a keep-going sprint would take', () => {
     assert.equal(isReady({ labels }, status), t.tier !== null, `${labels.join(' ') || 'no labels'} on ${status}`);
   }
   assert.equal(isReady({ labels: ['who:claude'], openBlockers: 1 }, 'Todo'), false);
+  // Parents and blocked issues: the picker agrees with Ready whatever the labels (claude-workflow#19).
+  for (const labels of labelSets) for (const extra of [{ openSubIssues: 1 }, { openBlockers: 2 }]) {
+    const t = takeable({ labels, assignees: [], ...extra }, 'Todo', { me: 'me', keepGoing: true, greedy: true });
+    assert.equal(t.tier, null, `${labels.join(' ') || 'no labels'} with ${JSON.stringify(extra)}`);
+    assert.equal(isReady({ labels, ...extra }, 'Todo'), false);
+  }
+  // An answered owner's decision whose build is a sub-issue waiting elsewhere is not offered.
+  const answered = takeable({ labels: ['who:you', 'type:decision'], assignees: [], openSubIssues: 1 }, 'Todo', { me: 'me', keepGoing: true, greedy: true });
+  assert.equal(answered.why, 'a parent (its open sub-issues are the work)');
+});
+
+test('a handed-off decision belongs in Awaiting decision, anything else handed off in Todo (claude-workflow#19)', () => {
+  assert.equal(columnFor({ labels: ['who:claude', 'type:decision', HANDED_OFF], status: null }), AWAITING);
+  assert.equal(columnFor({ labels: ['who:you', HANDED_OFF], status: null }), 'Todo');
+  assert.equal(columnFor({ labels: ['who:together', 'type:decision', HANDED_OFF], status: null, decided: true }), 'Todo');
 });
 
 test('Awaiting decision holds what waits on a decision, and nothing a sprint can do', () => {

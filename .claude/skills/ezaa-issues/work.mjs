@@ -14,7 +14,8 @@
 //   node .claude/skills/<prefix>-issues/work.mjs handoff 65 --note "What Claude built; what is left, for whom"
 //     Claude's part of a shared or owner's issue is done and the rest needs a person (a decision,
 //     a real-world step): comments the note, labels it status:claude-part-done so no sprint takes
-//     it again until that label comes off, keeps it open and moves the card back to Todo.
+//     it again until that label comes off, keeps it open and moves the card to the column the
+//     board's rules give it: Awaiting decision for a prepared decision, otherwise Todo.
 //   node .claude/skills/<prefix>-issues/work.mjs tidy
 //     Moves the card of every closed issue that is not on Done to Done, and closes every
 //     open parent whose sub-issues are all closed (a merge closes sub-issues, never their
@@ -42,7 +43,7 @@
 import { gh as ghRun } from './gh.mjs';
 
 import { REPO, REPO_NAME, OWNER, PROJECT } from './config.mjs';
-import { READY, AWAITING, readyMoves, isDecided, answeredLabels, parentReviewMoves, isReady } from './ready-rules.mjs';
+import { READY, AWAITING, readyMoves, isDecided, answeredLabels, parentReviewMoves, isReady, columnFor } from './ready-rules.mjs';
 const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const args = process.argv.slice(2);
 const [action, numberArg] = args;
@@ -246,8 +247,21 @@ function setStatus(name) {
   // (an archived card can't be edited).
   if (item.isArchived) run('board: unarchive', ['project', 'item-archive', PROJECT, '--owner', OWNER, '--id', item.id, '--undo']);
   const option = field.options.find(o => o.name === name);
-  if (!option) { console.log(`board: no "${name}" column; add it in the project's settings to use it`); return; }
+  if (!option) { console.log(`board: no "${name}" column; add it in the project's settings to use it`); return false; }
   run(`board: ${name}`, ['project', 'item-edit', '--id', item.id, '--project-id', project.id, '--field-id', field.id, '--single-select-option-id', option.id]);
+  return true;
+}
+
+// What the Ready rules need to know about this issue (ready-rules.mjs), and its column.
+function readyFacts() {
+  const q = `query($o:String!,$r:String!,$i:Int!){ repository(owner:$o,name:$r){ issue(number:$i){ state labels(first:30){ nodes { name } }
+    subIssuesSummary { total completed } issueDependenciesSummary { blockedBy }
+    comments(last:50){ nodes { authorAssociation body } }
+    projectItems(first:10){ nodes { project { number } fieldValueByName(name:"Status"){ ... on ProjectV2ItemFieldSingleSelectValue { name } } } } } } }`;
+  const c = ghJson(['api', 'graphql', '-f', `query=${q}`, '-f', `o=${OWNER}`, '-f', `r=${REPO_NAME}`, '-F', `i=${number}`]).data.repository.issue;
+  const status = c.projectItems.nodes.find(n => String(n.project.number) === PROJECT)?.fieldValueByName?.name ?? null;
+  return { status, item: { state: c.state, labels: c.labels.nodes.map(l => l.name), openSubIssues: (c.subIssuesSummary?.total || 0) - (c.subIssuesSummary?.completed || 0),
+    openBlockers: c.issueDependenciesSummary?.blockedBy || 0, decided: isDecided(c.comments?.nodes || []) } };
 }
 
 if (action === 'start') {
@@ -264,7 +278,12 @@ if (action === 'start') {
   run(`label ${HANDED}`, ['label', 'create', HANDED, '--repo', REPO, '--color', 'bfdadc', '--description', "Claude's part is done; the rest waits on a person", '--force']);
   run(`add ${HANDED}`, ['issue', 'edit', String(number), '--repo', REPO, '--add-label', HANDED]);
   run('comment', ['issue', 'comment', String(number), '--repo', REPO, '--body', `**Claude's part is done; the rest is for a person.** ${note}\n\nTake the \`${HANDED}\` label off when there is more for a sprint to do here.`]);
-  setStatus('Todo');
+  // The column the board's rules give it now (claude-workflow#19): a prepared decision goes to
+  // Awaiting decision, everything else to Todo. Its card is In Progress (begin), so it is read as unplaced.
+  let column = 'Todo';
+  try { const { item } = readyFacts(); column = columnFor({ ...item, labels: [...new Set([...item.labels, HANDED])], status: null }); } catch { /* the board's rules are a help: Todo is never wrong */ }
+  if (column === READY) column = 'Todo'; // handed back means a person is next, never Ready
+  if (!setStatus(column) && column !== 'Todo') setStatus('Todo');
 } else if (action === 'review') {
   const note = opt('note');
   if (!note) { console.error('review needs --note "what changed, where, and the PR"'); process.exit(1); }
@@ -272,12 +291,7 @@ if (action === 'start') {
   run('comment', ['issue', 'comment', String(number), '--repo', REPO, '--body', `**Done, waiting for the merge.** ${note}`]);
   setStatus('In Review');
 } else if (action === 'ready') {
-  const q = `query($o:String!,$r:String!,$i:Int!){ repository(owner:$o,name:$r){ issue(number:$i){ state labels(first:30){ nodes { name } }
-    subIssuesSummary { total completed } issueDependenciesSummary { blockedBy }
-    projectItems(first:10){ nodes { project { number } fieldValueByName(name:"Status"){ ... on ProjectV2ItemFieldSingleSelectValue { name } } } } } } }`;
-  const c = ghJson(['api', 'graphql', '-f', `query=${q}`, '-f', `o=${OWNER}`, '-f', `r=${REPO_NAME}`, '-F', `i=${number}`]).data.repository.issue;
-  const status = c.projectItems.nodes.find(n => String(n.project.number) === PROJECT)?.fieldValueByName?.name ?? null;
-  const item = { state: c.state, labels: c.labels.nodes.map(l => l.name), openSubIssues: (c.subIssuesSummary?.total || 0) - (c.subIssuesSummary?.completed || 0), openBlockers: c.issueDependenciesSummary?.blockedBy || 0 };
+  const { status, item } = readyFacts();
   // --release: a sprint let go of it (skip), so In Progress no longer holds it.
   const from = args.includes('--release') && status === 'In Progress' ? null : status;
   if (status === READY) console.log(`#${number}: on ${READY} already`);

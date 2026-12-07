@@ -525,12 +525,17 @@ export const TIERS = [
 
 /**
  * { tier } when this sprint may take the issue (lower tiers first), or
- * { tier: null, why }. issue: { labels: [names], assignees: [logins] };
+ * { tier: null, why }. issue: { labels: [names], assignees: [logins], openSubIssues, openBlockers };
  * status: its board column. greedy: a keep-going sprint not started --no-greedy.
  */
-export function takeable({ labels = [], assignees = [] }, status, { me, also = [], mine = false, keepGoing = false, greedy = false } = {}) {
+export function takeable({ labels = [], assignees = [], openSubIssues = 0, openBlockers = 0 }, status, { me, also = [], mine = false, keepGoing = false, greedy = false } = {}) {
   const has = l => labels.includes(l);
   if (has('type:epic') || has('inbox')) return { tier: null, why: 'a parent or the Inbox' };
+  // The same rule as the board's Ready column (ready-rules.mjs isReady, claude-workflow#19): an
+  // issue with open sub-issues is a parent (its sub-issues are the work), and one blocked by an
+  // open issue waits for it, whatever its labels say.
+  if (openSubIssues > 0) return { tier: null, why: 'a parent (its open sub-issues are the work)' };
+  if (openBlockers > 0) return { tier: null, why: 'blocked by an open issue' };
   const waiting = labels.find(l => l.startsWith('status:'));
   if (waiting) return { tier: null, why: `waiting on a person (${waiting})` };
   if (status === 'In Review') return { tier: null, why: 'in review' };
