@@ -421,8 +421,11 @@ function publishLinked(s, name, running) {
 // Every finished issue's 5-hour usage goes into the board's "Usage %" number
 // field, so the cost of each size is measured across sprints (the state file is
 // deleted by `end`; the board stays). The field is made on first use.
+// Read once per command: every read is a full board listing, and GitHub's GraphQL limit is shared
+// by every script a sprint runs (one run of `next` used to list it twice).
+let boardItemsRead = null;
 function boardItems() {
-  return JSON.parse(sh('gh', ['project', 'item-list', PROJECT, '--owner', OWNER, '--limit', '1000', '--format', 'json'])).items;
+  return boardItemsRead ??= JSON.parse(sh('gh', ['project', 'item-list', PROJECT, '--owner', OWNER, '--limit', '1000', '--format', 'json'])).items;
 }
 // [{ n, size, usage }] for the board's issues (the field keys are the lowercased field names).
 function boardUsage() {
@@ -495,7 +498,9 @@ function dropIfLost(s) {
 
 // Each open issue's board column (Todo, In Progress, In Review…). In Review: built and
 // pushed, waiting for a merge; In Progress under someone else: they are on it now.
+let boardStatusRead = null;
 function boardStatus() {
+  if (boardStatusRead) return boardStatusRead;
   const q = `query($after:String){ user(login:"${OWNER}"){ projectV2(number:${PROJECT}){ items(first:100, after:$after){
     pageInfo { hasNextPage endCursor } nodes { content { ... on Issue { number state } } fieldValueByName(name:"Status"){ ... on ProjectV2ItemFieldSingleSelectValue { name } } } } } } }`;
   const columns = new Map();
@@ -509,7 +514,7 @@ function boardStatus() {
       after = items.pageInfo.hasNextPage ? items.pageInfo.endCursor : null;
     } while (after);
   } catch { /* the board is a help here, not a must: without it, nothing is left out */ }
-  return columns;
+  return (boardStatusRead = columns);
 }
 
 // mine: issues already assigned to the person running the sprint. Otherwise also
@@ -964,10 +969,13 @@ if (action === 'wind-down') {
   process.exit(0);
 }
 
-if (action === 'next') {
+// What to take next. `next` prints it, and so do `finish`, `skip` and `handoff` at their end, so
+// the loop goes from one issue to the next without a turn of its own for `next` (each turn
+// re-reads the whole conversation, the largest cost of a long sprint).
+async function listNext(s) {
   if (s?.windDown) {
     console.log(`WIND DOWN: asked ${new Date(s.windDown.at).toLocaleTimeString()}. Start no new issue${s.current ? `; finish #${s.current.n}, then checkpoint` : '; checkpoint now'}.`);
-    process.exit(0);
+    return;
   }
   dropIfLost(s);
   const u = await usage(30);
@@ -1035,6 +1043,9 @@ if (action === 'next') {
   if (!list.length) console.log(rest.length || first.length ? 'Nothing that fits the room left now.' : nothingLeft(found.left));
   // The PR's status line says "work done" at the checkpoint when nothing was left (not when only room ran out).
   if (s && !list.length && !rest.length && !first.length && j.verdict === 'GO') { s.nothingLeftAt = new Date().toISOString(); writeState(s); }
+}
+if (action === 'next') {
+  await listNext(s);
   process.exit(0);
 }
 
@@ -1059,8 +1070,8 @@ if (action === 'handoff') {
   if (committed && !s.external) { pr = publish(s, true); console.log(`pushed; PR #${pr} lists #${n} under "Prepared, waiting on a person" (no Fixes)`); }
   const work = join(sh('git', ['rev-parse', '--show-toplevel']), '.claude', 'skills', `${PREFIX}-issues`, 'work.mjs');
   console.log(sh(process.execPath, [work, 'handoff', String(n), '--note', `${why}${pr ? `; what Claude built is on PR #${pr}, which leaves this issue open` : ''}`]));
-  console.log(judge(await usage(30), s).line);
-  console.log(inboxLine('Do the Inbox pass before the next issue.'));
+  console.log('\nNext:');
+  await listNext(s);
   process.exit(0);
 }
 
@@ -1147,13 +1158,14 @@ if (action === 'begin' || action === 'finish' || action === 'skip') {
   }
   if (action === 'begin') delete s.nothingLeftAt;
   if (action === 'begin' || action === 'finish') delete s.pausedAt;
-  let beginTitle = null;
+  let beginTitle = null, beginBody = null;
   const u = await usage(30);
   if (action === 'begin') {
     const b = judge(u, s);
     if (b.verdict === 'WRAP' || b.verdict === 'STOP') { console.log(`${b.line}\nNo new issue now: checkpoint instead.`); process.exit(6); }
-    const viewed = JSON.parse(sh('gh', ['issue', 'view', String(n), '--repo', REPO, '--json', 'labels,title']));
+    const viewed = JSON.parse(sh('gh', ['issue', 'view', String(n), '--repo', REPO, '--json', 'labels,title,body']));
     beginTitle = viewed.title || null;
+    beginBody = viewed.body || '';
     const sizes = viewed.labels.map(l => l.name);
     // --asked: the person asked for this issue now (maintainer, 2026-11-14), so the
     // fresh-window rule gives way; keep-going and the weekly room still hold.
@@ -1252,12 +1264,22 @@ if (action === 'begin' || action === 'finish' || action === 'skip') {
   } else if (action === 'skip') {
     s.skipped.push({ n, why: opt('why') || 'no reason given' });
     if (s.current?.n === n) s.current = null;
+    // Its card leaves In Progress (begin put it there): back to Ready, or Todo.
+    if (!s.external) {
+      const work = join(sh('git', ['rev-parse', '--show-toplevel']), '.claude', 'skills', `${PREFIX}-issues`, 'work.mjs');
+      try { sh(process.execPath, [work, 'ready', String(n), '--release'], true); } catch { console.log(`(could not move #${n}'s card off In Progress; do it by hand)`); }
+    }
   }
   writeState(s);
-  console.log(judge(u, s).line);
-  console.log(inboxLine(action === 'begin'
-    ? 'Log them now, before building this issue (an Inbox pass is between issues, never inside one).'
-    : 'Do the Inbox pass before the next issue.'));
+  if (action === 'begin') {
+    console.log(judge(u, s).line);
+    console.log(inboxLine('Log them now, before building this issue (an Inbox pass is between issues, never inside one).'));
+    // The issue itself, so building starts without a separate `gh issue view`.
+    if (beginBody !== null) console.log(`\n#${n} ${beginTitle ?? ''}\n${beginBody.trim() || '(no description)'}`);
+  } else {
+    console.log('\nNext:');
+    await listNext(s);
+  }
   process.exit(0);
 }
 
