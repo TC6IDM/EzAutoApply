@@ -45,6 +45,8 @@ It never commits or pushes to a repo's `main`, force-pushes, or merges a PR. A r
 
 ## 5. After
 
+- **Boards.** The run also brings each repo's Project board to the template board (`board-sync.mjs`: views, layouts, filters, columns shown, fields). Read its **BY HAND** lines: what GitHub's API can't do (a view's grouping and sort, a column or option missing on a board in use, a built-in field, the Auto-add workflow). With Claude in Chrome in this session (`mcp__claude-in-chrome__*` tools), do them there, one link at a time, and say what was done. Without it, tell the person plainly: these steps need a browser, so either they do them by hand from the links, or they open a session that has Claude in Chrome. A session in Code Mode has no browser tools: they exit, set `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=0`, and start `claude --chrome`. Never report a hand step as done when it was not.
+
 - Give the person each PR's link. Merging them is theirs.
 - A release that needs a repo-owned change (a new `config.mjs` value, a `settings.json` hook, a `SKILL.repo.md` line) cannot be made by the sync: say which, per repo, and offer to make it on that repo's sync branch (its own yes, under that repo's rules).
 - Anyone running sprints pulls `main` after the merge; a sprint already running keeps the old scripts until it is restarted.
