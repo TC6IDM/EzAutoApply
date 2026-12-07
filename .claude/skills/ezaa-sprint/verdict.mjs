@@ -602,15 +602,20 @@ export function readRecord(body) {
 
 /**
  * Of the person's open PRs ({number, headRefName, body, updatedAt}), the sprint
- * to carry on: a sprint/ branch whose record was not ended, the latest first.
- * A PR from before records (no block) is never taken over.
+ * to carry on: an open sprint/ PR whatever its record says (unended first,
+ * then ended, then one with no record; the latest of each)
+ * (claude-workflow#15). An ended sprint whose PR is still open is carried on, not
+ * started again beside it; a PR from before records (no block) is carried on too,
+ * with a fresh record. Only start --new makes a second sprint PR.
  */
 export function resumableSprint(prs = []) {
   return prs
     .filter(p => String(p.headRefName || '').startsWith('sprint/'))
     .map(p => ({ ...p, record: readRecord(p.body) }))
-    .filter(p => p.record && !p.record.ended)
-    .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))[0] || null;
+    // A running or paused sprint first, then an ended one, then one with no record; the latest of each.
+    .map(p => ({ ...p, rank: !p.record ? 2 : p.record.ended ? 1 : 0 }))
+    .sort((a, b) => a.rank - b.rank || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
+    .map(({ rank, ...p }) => p)[0] || null;
 }
 
 /** A new start's state with the record put back: its history, the new flags, its readings after the old. */
