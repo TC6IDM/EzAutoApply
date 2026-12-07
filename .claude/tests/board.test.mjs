@@ -2,7 +2,7 @@
 // Run: node --test ".claude/tests/*.test.mjs"
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { planBoard, withProjectNumber, describe } from '../skills/ezaa-issues/board-plan.mjs';
+import { planBoard, withProjectNumber, describe, planMirror, mapFilter } from '../skills/ezaa-issues/board-plan.mjs';
 import * as config from '../skills/ezaa-issues/config.mjs';
 
 // The plan is tested against a fixed spec, so these tests do not depend on this repo's own board.
@@ -47,43 +47,41 @@ const ptrainr = () => ({
 });
 
 test('a fresh copy of PTrainr needs exactly what was done by hand on 2026-11-17', () => {
-  const steps = planBoard(BOARD, ptrainr());
+  const steps = planBoard(BOARD, ptrainr(), { fresh: true });
   assert.deepEqual(steps.map(s => [s.kind, s.name]), [
-    ['options', 'Who'], ['options', 'Platform'], ['filter', 'Now'], ['filter', 'Needs you'], ['dropView', 'Pre-business'],
+    ['options', 'Who'], ['options', 'Platform'], ['dropView', 'Pre-business'],
   ]);
   assert.deepEqual(steps[0].to, ['you', 'claude', 'together']);
   assert.deepEqual(steps[1].to, ['Extension', 'Classifier', 'Bridge', 'Agents', 'Tooling', 'Site', 'Several', 'None']);
-  assert.equal(steps[2].to, `milestone:"${MILESTONE_ORDER[0]}" -kind:Epic`);
 });
 
 test('a board that matches needs nothing, so a re-run changes nothing', () => {
   const board = ptrainr();
-  for (const step of planBoard(BOARD, board)) {
+  for (const step of planBoard(BOARD, board, { fresh: true })) {
     if (step.kind === 'options') board.fields.find(f => f.id === step.fieldId).options = step.options;
     if (step.kind === 'filter') board.views.find(v => v.id === step.viewId).filter = step.to;
     if (step.kind === 'dropView') board.views = board.views.filter(v => v.id !== step.viewId);
   }
-  assert.deepEqual(planBoard(BOARD, board), []);
+  assert.deepEqual(planBoard(BOARD, board, { fresh: true }), []);
 });
 
 test('surviving options keep their colour; new ones get one', () => {
   const board = ptrainr();
   board.fields.find(f => f.name === 'Who').options = [{ name: 'you', color: 'RED' }, { name: 'lawyer', color: 'BLUE' }];
-  const who = planBoard(BOARD, board).find(s => s.name === 'Who');
+  const who = planBoard(BOARD, board, { fresh: true }).find(s => s.name === 'Who');
   assert.equal(who.options.find(o => o.name === 'you').color, 'RED');
   assert.ok(who.options.every(o => /^[A-Z]+$/.test(o.color)));
 });
 
-test('a rename, a missing field and a missing view are reported', () => {
+test('a rename and a missing field are reported (a missing view is board-sync\'s: planMirror)', () => {
   const board = ptrainr();
   board.title = 'Demo (copy)';
   board.fields = board.fields.filter(f => f.name !== 'Kind');
   board.views = board.views.filter(v => v.name !== 'Now');
-  const kinds = planBoard(BOARD, board).map(s => `${s.kind}:${s.name ?? s.to}`);
+  const kinds = planBoard(BOARD, board, { fresh: true }).map(s => `${s.kind}:${s.name ?? s.to}`);
   assert.ok(kinds.includes('title:Demo'));
   assert.ok(kinds.includes('missingField:Kind'));
-  assert.ok(kinds.includes('missingView:Now'));
-  for (const s of planBoard(BOARD, board)) assert.equal(typeof describe(s), 'string');
+  for (const s of planBoard(BOARD, board, { fresh: true })) assert.equal(typeof describe(s), 'string');
 });
 
 test('withProjectNumber rewrites only the PROJECT line', () => {
@@ -100,7 +98,8 @@ test('this repo\'s config.mjs BOARD and linked repos are well-formed', () => {
   for (const k of ['Priority', 'Size', 'Who', 'Platform', 'Kind']) assert.ok(Array.isArray(own.options[k]) && own.options[k].length, `options.${k}`);
   assert.deepEqual(own.options.Platform.slice(0, Object.keys(PLATFORM).length), Object.values(PLATFORM));
   assert.ok(order.length >= 1);
-  assert.match(own.views.Now, new RegExp(order[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), 'the Now view filters on the first milestone');
+  // Views come from the template board (board-sync.mjs); a repo pins a filter only on purpose.
+  if (own.viewFilters) for (const [name, filter] of Object.entries(own.viewFilters)) assert.equal(typeof filter, 'string', `viewFilters.${name}`);
   // A linked repo's label is a real label, never the project a fork came from, and its issues route there.
   for (const [name, l] of Object.entries(LINKED_REPOS)) {
     assert.ok(LABELS[l.label], `${name}'s label ${l.label} is in LABELS`);
@@ -108,4 +107,38 @@ test('this repo\'s config.mjs BOARD and linked repos are well-formed', () => {
     assert.equal(linkedRepoOf([{ name: l.label }]), name);
   }
   assert.equal(linkedRepoOf(['type:bug']), null);
+});
+
+test('planMirror brings an older board to the template, and leaves to a person what the API cannot do (claude-workflow#20)', () => {
+  const f = (name, dataType = 'SINGLE_SELECT', options) => ({ id: name, name, dataType, options: options && options.map(n => ({ name: n, color: 'GRAY' })) });
+  const template = { fields: [f('Title', 'TITLE'), f('Status', 'SINGLE_SELECT', ['Todo', 'Ready', 'Done']), f('Usage %', 'NUMBER'), f('Labels', 'LABELS')],
+    views: [
+      { name: 'Now', layout: 'BOARD_LAYOUT', filter: 'milestone:"Now: pilot" -kind:Epic', fields: ['Title', 'Status', 'Labels'], groupBy: [], verticalGroupBy: ['Status'], sortBy: [{ field: 'Priority', direction: 'ASC' }] },
+      { name: 'Mine', layout: 'TABLE_LAYOUT', filter: 'assignee:@me', fields: ['Title'], groupBy: [], verticalGroupBy: [], sortBy: [] },
+      { name: 'Private', layout: 'TABLE_LAYOUT', filter: '', fields: ['Title'] },
+    ] };
+  const board = { fields: [f('Title', 'TITLE'), f('Status', 'SINGLE_SELECT', ['Todo', 'Done'])],
+    views: [{ id: 'v1', number: 1, name: 'Now', layout: 'TABLE_LAYOUT', filter: 'old', fields: ['Title'], groupBy: [], verticalGroupBy: [], sortBy: [] },
+      { id: 'v9', number: 9, name: 'Old view', layout: 'TABLE_LAYOUT', filter: '', fields: [] }] };
+  const steps = planMirror(template, board, { milestones: ['Now: fill accuracy', 'Later'], skip: ['Private'] });
+  const kinds = steps.map(s => `${s.kind}:${s.name}`);
+  assert.ok(kinds.includes('createField:Usage %'));
+  assert.ok(kinds.includes('hand:Labels'), 'a built-in field is turned on by hand');
+  assert.ok(steps.some(s => s.kind === 'hand' && s.name === 'Status' && /"Ready"/.test(s.what)), 'a missing column on a board in use is a hand step, never an options rewrite');
+  assert.ok(!steps.some(s => s.kind === 'options'), 'options of a field in use are never rewritten');
+  assert.deepEqual(steps.find(s => s.kind === 'filter').to, 'milestone:"Now: fill accuracy" -kind:Epic', 'the milestone maps to the repo\'s own');
+  assert.ok(kinds.includes('layout:Now') && kinds.includes('createView:Mine') && kinds.includes('hand:Now'));
+  assert.ok(!kinds.some(k => k.endsWith(':Private')), 'a skipped view is left out');
+  assert.ok(kinds.includes('extraView:Old view'));
+  assert.ok(planMirror(template, board, { skip: ['Private'], prune: true }).some(s => s.kind === 'dropView' && s.name === 'Old view'));
+  assert.equal(planMirror(template, board, { filters: { Now: 'is:open' }, skip: ['Private'] }).find(s => s.kind === 'filter').to, 'is:open', 'a pinned filter wins');
+  assert.equal(mapFilter('milestone:"Later" x', ['Now', 'Later']), 'milestone:"Later" x');
+});
+
+test('planBoard rewrites options only on a fresh copy; on a board in use a missing option is a hand step', () => {
+  const want = { title: 'D', template: { number: 2 }, status: ['Todo', 'Ready', 'Done'], options: {}, views: {} };
+  const board = { title: 'D', number: 7, fields: [{ id: 's', name: 'Status', options: [{ name: 'Todo' }, { name: 'Done' }] }], views: [] };
+  assert.deepEqual(planBoard(want, board).map(s => s.kind), ['hand']);
+  assert.deepEqual(planBoard(want, board, { fresh: true }).map(s => s.kind), ['options']);
+  assert.deepEqual(planBoard({ ...want, views: { Now: 'x' } }, { ...board, views: [{ id: 'v', name: 'Now', filter: 'y' }] }).filter(s => s.kind === 'filter'), [], 'views come from the template board, not config');
 });

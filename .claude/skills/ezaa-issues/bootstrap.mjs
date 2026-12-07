@@ -46,6 +46,7 @@ const loadBoard = number => {
 };
 
 let board = PROJECT && !args.includes('--new-board') ? loadBoard(PROJECT) : null;
+let fresh = false; // copied in this run: nothing holds a value yet
 if (board && board.title !== BOARD.title) console.log(`config.mjs's PROJECT ${PROJECT} is "${board.title}", not "${BOARD.title}": checking it anyway (--new-board to copy a fresh one)`);
 if (!board) {
   const template = loadBoard(BOARD.template.number);
@@ -59,12 +60,13 @@ if (!board) {
     board = null;
   } else {
     board = loadBoard(made.copyProjectV2.projectV2.number);
+    fresh = true;
   }
 }
 
 if (board) {
   console.log(`board #${board.number} "${board.title}": https://github.com/users/${OWNER}/projects/${board.number}`);
-  const steps = planBoard(BOARD, board);
+  const steps = planBoard(BOARD, board, { fresh });
   if (!steps.length) console.log('  matches config.mjs: nothing to change');
   for (const step of steps) {
     const what = `  ${describe(step)}`;
@@ -76,6 +78,7 @@ if (board) {
     if (step.kind === 'filter') gqlWrite(what, `mutation { updateProjectV2View(input: { viewId: ${q(step.viewId)}, filter: ${q(step.to)} }) { clientMutationId } }`);
     if (step.kind === 'dropView') gqlWrite(what, `mutation { deleteProjectV2View(input: { viewId: ${q(step.viewId)} }) { clientMutationId } }`);
     if (step.kind === 'missingField' || step.kind === 'missingView') console.log(`${what}: add it by hand or fix the template`);
+    if (step.kind === 'hand') console.log(what);
   }
   const linked = JSON.parse(read(['api', 'graphql', '-f', `query={ repository(owner: ${q(OWNER)}, name: ${q(REPO.split('/')[1])}) { projectsV2(first: 20) { nodes { number } } } }`])).data.repository.projectsV2.nodes.map(p => p.number);
   if (!linked.includes(board.number)) write(`link ${REPO} to board #${board.number}`, ['project', 'link', String(board.number), '--owner', OWNER, '--repo', REPO]);
