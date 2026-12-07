@@ -909,7 +909,7 @@ if (action === 'start') {
       } catch { console.log('(could not read the branch\'s PR; starting a fresh record on it)'); }
     }
   } else if (!flag('new') && (resumed = findOpenSprint())) {
-    // The PR is the sprint (claude-workflow#14): a checkpointed, unended sprint PR of the person's is carried on.
+    // The PR is the sprint (claude-workflow#14, #15): the person's latest open sprint PR is carried on, ended or not.
     branch = resumed.headRefName;
     sh('git', ['fetch', 'origin', branch]);
     if (branchExists('.', branch)) {

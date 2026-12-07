@@ -513,7 +513,7 @@ test('record: resume after a checkpoint carries on the same sprint with the new 
   assert.equal(s.resumedAt, '2026-12-02T08:00:00Z');
 });
 
-test('record: with no state file the open PR alone is enough; an ended or recordless one is never taken', () => {
+test('record: with no state file the open PR alone is enough; an ended or recordless sprint PR still open is carried on (claude-workflow#15)', () => {
   const prs = [
     { number: 39, headRefName: 'sprint/old', body: bodyWith({ ...earlier, ended: true }), updatedAt: '2026-12-01T23:00:00Z' },
     { number: 38, headRefName: 'sprint/before-records', body: '## Done\n- Fixes #1', updatedAt: '2026-12-01T23:30:00Z' },
@@ -523,7 +523,11 @@ test('record: with no state file the open PR alone is enough; an ended or record
   const pick = resumableSprint(prs);
   assert.equal(pick.number, 40);
   assert.equal(pick.record.done.length, 2);
-  assert.equal(resumableSprint(prs.filter(p => p.number !== 40)), null, 'after end: a new sprint and PR');
+  const ended = resumableSprint(prs.filter(p => p.number !== 40 && p.number !== 38));
+  assert.equal(ended.number, 39, 'an ended sprint whose PR is open is carried on, never a second PR beside it');
+  assert.equal(resumeState(ended.record, fresh(), 39).ended, undefined, 'and it runs again');
+  assert.equal(resumableSprint(prs.filter(p => p.number === 38)).number, 38, 'a PR from before records too');
+  assert.equal(resumableSprint(prs.filter(p => p.number === 37)), null, 'never a branch that is not a sprint');
   assert.equal(resumableSprint([]), null);
   const newer = { number: 41, headRefName: 'sprint/2026-12-02-0100', body: bodyWith({ ...earlier, pr: 41 }), updatedAt: '2026-12-02T01:00:00Z' };
   assert.equal(resumableSprint([...prs, newer]).number, 41, 'the latest of two');
