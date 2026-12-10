@@ -4,7 +4,8 @@
 // held a sprint's `finish` for 24 minutes (1456 s of wall clock for 0.8 s of CPU),
 // and the same call answered in 0.3 s a moment later. So each call here has a
 // time limit, read-only calls are tried again after a stall, a reset or a 5xx,
-// and a write is never tried twice (one that landed would land twice).
+// and a write is never tried twice (one that landed would land twice) unless its caller says
+// repeating it is harmless (`repeatable`: archiving a card, setting a field to a value; #23).
 // Calls slower than SLOW_MS go to a log, so slowness can be told from hanging
 // (`sprint.mjs stalls` prints it). The log holds the command's first words and
 // the time, never its arguments' text (bodies, notes).
@@ -46,10 +47,19 @@ export function ghTransient(text) {
   return /ETIMEDOUT|timed out|timeout|connection reset|reset by peer|EOF|broken pipe|TLS handshake|i\/o timeout|no such host|could not resolve host|connection refused|network is unreachable|HTTP 50[0234]|\b50[234] (Bad Gateway|Service Unavailable|Gateway Timeout)|secondary rate limit|something went wrong/i.test(text || '');
 }
 
+/** True when GitHub refused the call for coming too fast. Refused is not done: even a write may be sent again. */
+export function ghRateLimited(text) {
+  return /rate limit|abuse detection|HTTP 429|submitted too quickly/i.test(text || '');
+}
+
+/** How long to wait after attempt `attempt`, in ms: short for the network, long for a rate limit. */
+export const ghPause = (errorText, attempt) => (ghRateLimited(errorText) ? 15000 * attempt : 1000 * attempt * attempt);
+
 /** 'retry' or 'fail' for a failed attempt (1-based) of `gh <args>`. */
-export function ghRetry(args, errorText, attempt, tries = GH_TRIES) {
+export function ghRetry(args, errorText, attempt, tries = GH_TRIES, repeatable = false) {
   if (attempt >= tries) return 'fail';
-  if (!ghReadOnly(args)) return 'fail';
+  if (ghRateLimited(errorText)) return 'retry';
+  if (!repeatable && !ghReadOnly(args)) return 'fail';
   return ghTransient(errorText) ? 'retry' : 'fail';
 }
 
@@ -68,13 +78,14 @@ function log(file, args, ms, outcome) {
 
 /**
  * Runs `gh <args>` and returns its trimmed stdout. Options: input (stdin text),
- * quiet (drop stderr), timeoutMs, tries, logTo (the slow-call log; null for none). Throws an Error whose message says
+ * quiet (drop stderr), timeoutMs, tries, repeatable (a write that is the same done twice), logTo (the slow-call log; null for none). Throws an Error whose message says
  * which call failed and how; a write that timed out says it may have landed.
  */
-export function gh(args, options = {}) { return ghWith({ bin: 'gh', pre: [] }, args, options); }
+export function gh(args, options = {}) { return ghWith(GH_STUB ? { bin: process.execPath, pre: [GH_STUB] } : { bin: 'gh', pre: [] }, args, options); }
+const GH_STUB = process.env.CLAUDE_WORKFLOW_GH_STUB;   // a script standing in for gh, for the tests alone
 
 /** gh() with the program named: { bin, pre } runs `bin ...pre ...args` (the tests use a stand-in). */
-export function ghWith({ bin, pre = [] }, args, { input, quiet = false, timeoutMs = GH_TIMEOUT_MS, tries = GH_TRIES, logTo = GH_LOG } = {}) {
+export function ghWith({ bin, pre = [] }, args, { input, quiet = false, timeoutMs = GH_TIMEOUT_MS, tries = GH_TRIES, repeatable = false, logTo = GH_LOG } = {}) {
   for (let attempt = 1; ; attempt++) {
     const began = Date.now();
     try {
@@ -89,7 +100,7 @@ export function ghWith({ bin, pre = [] }, args, { input, quiet = false, timeoutM
       const stalled = e.code === 'ETIMEDOUT' || (e.signal && ms >= timeoutMs - 50);
       const said = stalled ? `no answer in ${Math.round(timeoutMs / 1000)} s` : String(e.stderr || e.message || '').trim().split('\n').slice(-1)[0];
       log(logTo, args, ms, stalled ? 'timeout' : 'failed');
-      if (ghRetry(args, stalled ? 'timeout' : `${e.stderr || ''} ${e.message || ''}`, attempt, tries) === 'retry') { pause(1000 * attempt * attempt); continue; }
+      if (ghRetry(args, stalled ? 'timeout' : `${e.stderr || ''} ${e.message || ''}`, attempt, tries, repeatable) === 'retry') { pause(process.env.CLAUDE_WORKFLOW_GH_STUB ? 1 : ghPause(`${e.stderr || ''} ${e.message || ''}`, attempt)); continue; }
       const write = !ghReadOnly(args);
       const err = new Error(`${ghName(args)}: ${said}${attempt > 1 ? ` (tried ${attempt} times)` : ''}${stalled && write ? '; it may have landed: check before running it again' : ''}`);
       err.stderr = e.stderr; err.status = e.status; err.stalled = stalled; err.cause = e;

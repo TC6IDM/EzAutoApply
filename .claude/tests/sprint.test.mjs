@@ -654,3 +654,86 @@ test("work.mjs's GraphQL queries close every brace they open (a missing one fail
     assert.equal((bare.match(/\{/g) || []).length, (bare.match(/\}/g) || []).length, q.slice(0, 80));
   }
 });
+
+import { closedSettles, answerPrs, ciResult, bodyDue, labelChanges, sameBody, owedReviews, checksFor, dryWake, DRY_AFTER, clarifyComment, CLARIFY_MARK, needsClarify, newerLock, conflictPlan, LOCK_FILE } from '../skills/ezaa-sprint/verdict.mjs';
+
+test('answers that name several questions at once are read (claude-workflow#10)', () => {
+  const listed = new Map(Array.from({ length: 12 }, (_, i) => [i + 1, `Question ${i + 1}?`]));
+  const all = [...listed.keys()];
+  const got = text => [...answeredNumbers(text, listed)].sort((a, b) => a - b);
+  for (const text of ['1 through 12, all of them pick the recommended option', 'Decisions 1,2,3,4,5,6,7,8,9,10,11,12 pick the recommended option',
+    '1-12 recommended', '1–12: the recommended ones', '1 to 12 go with the recommended', 'all', 'All of them.', 'all of them: the recommended option', 'the recommended option for all of them', 'every one as recommended']) assert.deepEqual(got(text), all, text);
+  assert.deepEqual(got('1-4 A'), [1, 2, 3, 4]);
+  assert.deepEqual(got('1, 2 and 5 yes'), [1, 2, 5]);
+  assert.deepEqual(got('1-3, 7 recommended'), [1, 2, 3, 7]);
+  assert.deepEqual(got('1 B\n3-5 A'), [1, 3, 4, 5]);
+  assert.deepEqual(got('give it 2-3 days'), [], 'a span of days is not an answer');
+  assert.deepEqual(got('see #3, #4 is done'), [], 'issue numbers are not answers');
+  assert.deepEqual(got('13-20 A'), [], 'numbers the post did not ask');
+  assert.deepEqual(got('all good here, thanks'), [], '"all" in passing answers nothing');
+});
+
+test('a closed issue settles only a question about it, and answers are read on every PR that asked (claude-workflow#10)', () => {
+  assert.equal(closedSettles({ issue: 5, text: 'Which colour?' }), false, 'asked while #5 was in hand, about something else');
+  assert.equal(closedSettles({ issue: 5, issueGiven: true, text: 'Which colour?' }), true, 'filed under #5 on purpose');
+  assert.equal(closedSettles({ issue: 5, text: 'Does #5 need a table?' }), true);
+  assert.equal(closedSettles({ issue: 5, text: 'Does #51 need a table?' }), false);
+  assert.equal(closedSettles({ text: 'No issue' }), false);
+  assert.deepEqual(answerPrs([{ postedOn: 40 }, { postedOn: 41 }, { postedOn: 39, answered: true }, { text: 'new' }], 41), [41, 40]);
+  assert.deepEqual(answerPrs([], null), []);
+});
+
+test("the checkpoint's CI result: failed with its link, pending, passed, or nothing to say (claude-workflow#12)", () => {
+  const run = (name, conclusion, started_at = '2026-01-01T00:00:00Z') => ({ name, status: conclusion ? 'completed' : 'in_progress', conclusion, started_at, html_url: `https://ci/${name}` });
+  assert.deepEqual(ciResult([]), { state: 'none', line: null });
+  assert.equal(ciResult([run('web', 'skipped')]).state, 'none', 'a running sprint skips CI on purpose');
+  const red = ciResult([run('web', 'failure'), run('android', 'success'), run('slow', null)]);
+  assert.equal(red.state, 'failed');
+  assert.equal(red.line, 'CI FAILED: web https://ci/web');
+  assert.equal(ciResult([run('web', 'failure'), run('web', 'success', '2026-01-01T01:00:00Z')]).state, 'passed', 'run again and green');
+  assert.equal(ciResult([run('web', 'success'), run('android', null)]).state, 'pending');
+  assert.match(ciResult([run('web', 'success'), run('old', 'cancelled')]).line, /1 check\(s\) passed, 1 cancelled/);
+});
+
+test('GitHub is written to only when something changes (claude-workflow#13)', () => {
+  assert.deepEqual(labelChanges(['on'], 'on', 'off'), { add: false, remove: false });
+  assert.deepEqual(labelChanges(['off'], 'on', 'off'), { add: true, remove: true });
+  assert.ok(sameBody('a\r\nb\n', 'a\nb'));
+  assert.ok(!sameBody('a', 'b'));
+  const now = Date.parse('2026-01-01T01:00:00Z');
+  assert.ok(bodyDue(null, now));
+  assert.ok(!bodyDue('2026-01-01T00:59:00Z', now));
+  assert.ok(bodyDue('2026-01-01T00:50:00Z', now));
+  assert.deepEqual(owedReviews([{ n: 1, owed: { at: '2026-01-01T00:50:00Z' } }, { n: 2, owed: { at: '2026-01-01T00:59:50Z' } }, { n: 3 }], now).map(d => d.n), [1], 'just refused: left for the next step');
+});
+
+test('checks run for the files a commit touched, and a wait with nothing new grows (claude-workflow#11)', () => {
+  const checks = [{ name: 'web', paths: '^app/', run: 'a' }, { name: 'any', run: 'b' }, { name: 'ios', paths: '^ios/', run: 'c' }];
+  assert.deepEqual(checksFor(checks, ['app/x.js']).map(c => c.name), ['web', 'any']);
+  assert.deepEqual(checksFor([], ['app/x.js']), []);
+  assert.equal(dryWake(1), 1800);
+  assert.equal(dryWake(DRY_AFTER), 3300);
+  assert.ok(dryWake(99) < 3600, 'inside the prompt cache');
+});
+
+test('the clarify pass: M and up, one fixed comment, nothing assumed in silence (claude-workflow#17)', () => {
+  assert.ok(needsClarify([{ name: 'size:M' }]) && needsClarify(['size:L']) && !needsClarify(['size:S']) && !needsClarify([]));
+  const text = clarifyComment([{ assumption: 'Phone | web', answer: 'both', source: 'CLAUDE.md' }, { assumption: 'Colour', question: 4, default: 'blue' }], 'by me');
+  assert.ok(text.startsWith(CLARIFY_MARK));
+  assert.match(text, /\| Phone \\\| web \| both \| CLAUDE\.md \|/);
+  assert.match(text, /\| Colour \| blue \(for now\) \| Asked as decision 4/);
+  assert.match(text, /by me$/);
+  assert.throws(() => clarifyComment([{ assumption: 'Colour', answer: 'blue' }]), /needs an answer with its source/);
+  assert.throws(() => clarifyComment([]), /no assumptions/);
+});
+
+test('a conflict with main: the newer lock is taken, anything else is named (claude-workflow#16)', () => {
+  const lock = version => JSON.stringify({ version });
+  assert.equal(newerLock(lock('0.19.1'), lock('0.20.0')), 'theirs');
+  assert.equal(newerLock(lock('0.20.0'), lock('0.9.0')), 'ours');
+  assert.equal(newerLock(lock('0.20.0'), lock('0.20.0')), null);
+  assert.equal(newerLock('<<<<', lock('0.20.0')), null);
+  assert.deepEqual(conflictPlan([LOCK_FILE], { ours: lock('0.19.1'), theirs: lock('0.20.0') }), { take: 'theirs' });
+  assert.match(conflictPlan(['src/a.js', LOCK_FILE], { ours: lock('0.1.0'), theirs: lock('0.2.0') }).say, /src\/a\.js, .*undone.*by hand/s);
+  assert.match(conflictPlan([LOCK_FILE, '.claude/skills/x/SKILL.md'], { synced: ['.claude/skills/x/SKILL.md'], prefix: 'demo' }).say, /demo-workflow-sync/);
+});

@@ -52,6 +52,15 @@ test('only a read-only call that failed on the network is tried again, at most t
   assert.equal(ghRetry(['issue', 'comment', '5', '--body', 'x'], 'timeout', 1), 'fail', 'a write that may have landed is never sent twice');
 });
 
+test('a write its caller calls repeatable is tried again on a server error, and only then', () => {
+  const archive = ['project', 'item-archive', '2', '--owner', 'o', '--id', 'x'];
+  const oops = 'GraphQL: Something went wrong while executing your query';
+  assert.equal(ghRetry(archive, oops, 1), 'fail');
+  assert.equal(ghRetry(archive, oops, 1, 3, true), 'retry');
+  assert.equal(ghRetry(archive, oops, 3, 3, true), 'fail');
+  assert.equal(ghRetry(archive, 'missing required scopes [read:org]', 1, 3, true), 'fail');
+});
+
 test('a call is named by its command words only, never its values', () => {
   assert.equal(ghName(['issue', 'comment', '5', '--body', 'a private note']), 'gh issue comment');
   assert.equal(ghName(['project', 'field-list', '2', '--owner', 'o']), 'gh project field-list');
