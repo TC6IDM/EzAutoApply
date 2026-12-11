@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { decide, gitDirs, normPath, sprintBranch, STALE_HOURS, KEEP_GOING_STALE_HOURS } from '../hooks/guard-rules.mjs';
+import { decide, gitDirs, normPath, sprintBranch, STALE_HOURS, LOOP_STALE_HOURS } from '../hooks/guard-rules.mjs';
 import * as verdict from '../skills/ezaa-sprint/verdict.mjs';
 
 const NOW = Date.parse('2026-11-18T12:00:00Z');
@@ -63,16 +63,16 @@ test('a stale sprint state counts as no sprint', () => {
   assert.equal(sprintBranch(old, old.branch, NOW), null);
   assert.equal(d('git commit -m x', { branch: old.branch, state: old }), null);
   assert.equal(d('git commit -m x', { branch: 'main', state: old }), 'ask');
-  const keepGoing = { ...old, keepGoing: true };
-  assert.equal(sprintBranch(keepGoing, old.branch, NOW), old.branch, 'keep-going waits out resets');
-  const tooOld = sprint({ keepGoing: true, readings: [{ at: hoursAgo(KEEP_GOING_STALE_HOURS + 1) }] });
+  assert.equal(sprintBranch({ ...old, loop: true }, old.branch, NOW), old.branch, 'a /loop sprint waits out resets');
+  assert.equal(sprintBranch({ ...old, keepGoing: true }, old.branch, NOW), null, 'keep-going without /loop does not');
+  const tooOld = sprint({ loop: true, readings: [{ at: hoursAgo(LOOP_STALE_HOURS + 1) }] });
   assert.equal(sprintBranch(tooOld, tooOld.branch, NOW), null);
   assert.equal(sprintBranch({ branch: 'sprint/x' }, 'sprint/x', NOW), null, 'no dates at all');
 });
 
 test('the guard and sprint.mjs agree on when a sprint is stale', () => {
   assert.equal(STALE_HOURS, verdict.STALE_HOURS);
-  assert.equal(KEEP_GOING_STALE_HOURS, verdict.KEEP_GOING_STALE_HOURS);
+  assert.equal(LOOP_STALE_HOURS, verdict.LOOP_STALE_HOURS);
 });
 
 test('gh pr merge is denied during a sprint, left alone otherwise', () => {

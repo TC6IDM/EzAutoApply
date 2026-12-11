@@ -3,7 +3,7 @@
 // these; .claude/tests/sprint.test.mjs tests them.
 
 export const STALE_HOURS = 14;              // a sprint left behind by a crash stops counting this long after its last step
-export const KEEP_GOING_STALE_HOURS = 8 * 24; // a keep-going sprint may wait out a weekly reset (maintainer, 2026-11-13)
+export const LOOP_STALE_HOURS = 8 * 24;     // a /loop sprint may wait out a weekly reset (maintainer, 2026-11-13)
 // The 5-hour window's lines.
 export const DEFAULT_SMALL_AT = 80;         // only size:S issues start at or above this % (maintainer, 2026-11-13)
 export const DEFAULT_NEW_AT = 94;           // no new issue at or above this %
@@ -63,7 +63,7 @@ export function judge(u, s) {
 
 export const isLarge = labels => labels.some(l => (l.name ?? l) === 'size:L' || (l.name ?? l) === 'size:XL');
 export function largeAllowed(u, s, asked = false) {
-  if (!s?.keepGoing) return { ok: false, why: 'size:L only in a keep-going sprint (it waits out a reset and carries on)' };
+  if (!s?.keepGoing) return { ok: false, why: 'size:L only in a keep-going sprint' };
   if (u.error || typeof u.session !== 'number' || typeof u.weekly !== 'number') return { ok: false, why: 'size:L needs a usage reading' };
   if (u.session > LARGE_SESSION_AT && !asked) return { ok: false, why: `size:L starts only in a fresh window (5-hour at most ${LARGE_SESSION_AT}%, now ${u.session}%)` };
   if (u.weekly >= LARGE_WEEKLY_UNDER) return { ok: false, why: `size:L needs weekly room (under ${LARGE_WEEKLY_UNDER}%, now ${u.weekly}%)` };
@@ -228,9 +228,35 @@ export function postedQuestions(body) {
   return map;
 }
 
-/** The numbers a reply answers, among those its post listed ("1 B", "1.B", "2. A 3. C", "2 keep main"). */
+// What may follow a range or a list of numbers for it to be an answer: a letter, or words that take the
+// recommended option. "1-2 days" is not one.
+const TAKES = String.raw`\s*[,:.)-]*\s*(?:$|all\b|each\b|both\b|are\b|is\b|pick|take|go\b|yes\b|ok\b|okay\b|agree|use\b|with\b|recommend|the\s+recommend|as\s+recommend|default|[A-Ha-h]\b)`;
+
+/**
+ * The numbers a reply answers, among those its post listed: "1 B", "1.B", "2. A 3. C", "2 keep main",
+ * and several at once (claude-workflow#10): "1 through 12 pick the recommended", "1-4 A", "1,2,3 yes",
+ * "all of them: the recommended option".
+ */
 export function answeredNumbers(body, listed) {
   const found = new Set();
+  const text = String(body || '');
+  const add = n => { if (listed.has(n)) found.add(n); };
+  const N = String.raw`(?<![#\w.])(\d{1,3})`, DASH = String.raw`\s*(?:-|–|—|\.\.\.?|…|to|through|thru)\s*`;
+  // A list whose items are numbers or ranges; every number named must be one the post asked.
+  const item = String.raw`\d{1,3}(?:${DASH}\d{1,3})?`;
+  const runs = new RegExp(String.raw`(?<![#\w.])(${item}(?:\s*(?:,\s*(?:and\s+|…\s*,\s*|\.\.\.\s*,\s*)?|and\s+|&\s*)${item})*)${TAKES}`, 'gim');
+  for (const m of text.matchAll(runs)) {
+    const list = m[1].replace(/,\s*(?:…|\.\.\.)\s*,/g, '-');
+    const parts = [...list.matchAll(new RegExp(`${N}(?:${DASH}(\\d{1,3}))?`, 'gi'))].map(p => [Number(p[1]), p[2] ? Number(p[2]) : Number(p[1])]);
+    if (parts.length === 1 && parts[0][0] === parts[0][1]) continue;          // one number alone: the rule below
+    if (!parts.every(([a, b]) => a <= b && listed.has(a) && listed.has(b))) continue;
+    for (const [a, b] of parts) for (let n = a; n <= b; n++) add(n);
+  }
+  // "All of them: the recommended option", either way round, or "all" on its own.
+  if (/^\s*(?:yes[,\s]+)?all(?:\s+of\s+(?:them|these|the\s+above))?\s*[.!]?\s*$/im.test(text)
+    || /\b(?:all|every(?:thing|\s+one)?|each)\b[^\n.,;]*\brecommend/i.test(text) || /\brecommend\w*[^\n.,;]*\b(?:for|on|to)\s+(?:all|every(?:thing|\s+one)?|each)\b/i.test(text)) {
+    if (!found.size) for (const n of listed.keys()) found.add(n);
+  }
   for (const m of String(body || '').matchAll(/(?:^|[\s,;(])(\d{1,3})\s*[.):-]?\s*[A-Za-z]/gm)) if (listed.has(Number(m[1]))) found.add(Number(m[1]));
   // A post with one question: any reply from someone who may answer is its answer.
   if (!found.size && listed.size === 1 && String(body || '').trim()) found.add([...listed.keys()][0]);
@@ -252,6 +278,20 @@ export function answeredTexts(comments = [], answerers = ANSWERERS) {
     for (const n of answeredNumbers(body, listed)) done.add(listed.get(n));
   }
   return done;
+}
+
+/**
+ * True when a question's issue being closed decides it: the question was filed under that issue on
+ * purpose (`ask --issue N`), or names it. One only asked while that issue was in hand is about
+ * something else, and stays open (claude-workflow#10).
+ */
+export function closedSettles(q) {
+  return Boolean(q?.issue) && (q.issueGiven === true || new RegExp(`#${q.issue}(?!\\d)`).test(String(q.text || '')));
+}
+
+/** The PRs whose threads may hold answers: the one in hand, then older ones that carry an open question. */
+export function answerPrs(questions = [], current = null) {
+  return [...new Set([current, ...questions.filter(q => !q.settled && !q.answered).map(q => q.postedOn)].filter(Boolean))];
 }
 
 /** The questions still open: not settled, and not answered in the thread. */
@@ -348,12 +388,13 @@ export function nowLine(s, running, now = Date.now()) {
     const weekly = (r.weekly ?? -1) > (r.session ?? -1);
     const iso = weekly ? r.weeklyResets : r.sessionResets;
     const when = resetLabel(iso, new Date(now));
-    if (when) resets = `${weekly ? 'weekly limit' : '5-hour limit'} resets ${when}: the check-up then resumes work`;
+    if (when) resets = `${weekly ? 'weekly limit' : '5-hour limit'} resets ${when}${s.nextWake ? ': the check-up then resumes work' : ''}`;
   }
   const done = (s.done || []).filter(d => !d.repo).length;
   const waiting = (s.handedOff || []).length;
   const decisions = (s.questions || []).filter(q => !q.settled && !q.answered).length;
-  const tail = [next, resets, `${done} done`, waiting ? `${waiting} waiting on a person` : '', decisions ? `${decisions} decision${decisions === 1 ? '' : 's'} open (see the latest "Decisions waiting" comment)` : ''].filter(Boolean).join(' · ');
+  const dry = reason === 'nothing-left' && (s.dry || 0) >= DRY_AFTER ? `nothing new in the last ${s.dry} checks, so it looks less often` : '';
+  const tail = [next, dry, resets, `${done} done`, waiting ? `${waiting} waiting on a person` : '', decisions ? `${decisions} decision${decisions === 1 ? '' : 's'} open (see the latest "Decisions waiting" comment)` : ''].filter(Boolean).join(' · ');
   return `**Status:** ${STOP_REASONS[reason]}${at ? ` ${clock(at)}` : ''} · ${tail}`;
 }
 
@@ -379,7 +420,7 @@ export function wakeAt({ wakeIn, nextWake } = {}, now = Date.now()) {
 export function pauseLine(s) {
   if (s?.ended) return '_The sprint has ended: no wake follows. Whatever is left is listed above; a new sprint picks it up._';
   if (s?.nextWake) return `_The sprint is paused: next wake about ${clock(s.nextWake)} (${new Date(s.nextWake).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })}). Then it reads the answers under its questions and the Inbox, and carries on._`;
-  return '_The sprint has checkpointed: CI runs once on this state. Nothing more arrives unless it resumes after a usage reset._';
+  return '_The sprint has checkpointed: CI runs once on this state. Nothing more arrives until someone starts it again._';
 }
 
 // ---------- finish, run again after it died half way ----------
@@ -576,7 +617,7 @@ export function nothingLeft(reasons) {
 // end of the body sprint.mjs already owns, rewritten with it every time.
 
 /** What a sprint keeps across a restart; the flags (queue, lines, keep-going…) are the new start's. */
-export const RECORD_KEYS = ['startedAt', 'title', 'intro', 'done', 'skipped', 'handedOff', 'leftForWatched', 'questions', 'answersSeen', 'approvals', 'permissionAsks', 'resets', 'compactions', 'pr', 'ended'];
+export const RECORD_KEYS = ['startedAt', 'title', 'intro', 'done', 'skipped', 'handedOff', 'leftForWatched', 'questions', 'answersSeen', 'approvals', 'permissionAsks', 'resets', 'compactions', 'rules', 'pr', 'ended'];
 const RECORD_RE = /<!-- sprint-record ([A-Za-z0-9+/=]+) -->/;
 
 /** The readings worth keeping: the first, each checkpoint and the last (the usage section's lines). */
@@ -629,4 +670,104 @@ export function resumeState(record, fresh, pr) {
   s.readings = [...keptReadings(record?.readings), ...(fresh.readings || [])];
   s.resumedAt = fresh.startedAt;
   return s;
+}
+
+// ---------- the checkpoint's CI result (claude-workflow#12) ----------
+const RED = new Set(['failure', 'timed_out', 'action_required', 'startup_failure']);
+
+/**
+ * What the PR's check runs say, from GitHub's check-runs list: { state, line }. state: 'none' (CI is off or
+ * has not started), 'pending', 'failed' or 'passed'. A job run again counts by its latest run. line is null
+ * when there is nothing to say.
+ */
+export function ciResult(runs = []) {
+  const latest = new Map();
+  for (const r of runs) { const was = latest.get(r.name); if (!was || String(r.started_at || '') >= String(was.started_at || '')) latest.set(r.name, r); }
+  // A skipped check says nothing (a running sprint's pushes skip CI on purpose).
+  const all = [...latest.values()].filter(r => r.conclusion !== 'skipped');
+  if (!all.length) return { state: 'none', line: null };
+  const red = all.filter(r => r.status === 'completed' && RED.has(r.conclusion));
+  if (red.length) return { state: 'failed', line: red.map(r => `CI FAILED: ${r.name}${r.html_url ? ` ${r.html_url}` : ''}`).join('\n') };
+  const waiting = all.filter(r => r.status !== 'completed').length;
+  if (waiting) return { state: 'pending', line: `CI: ${waiting} of ${all.length} check(s) still running; leave it, the next wake reads the result` };
+  const passed = all.filter(r => r.conclusion === 'success').length;
+  return { state: 'passed', line: `CI: ${passed} check(s) passed${passed < all.length ? `, ${all.length - passed} cancelled or neutral` : ''}` };
+}
+
+// ---------- fewer writes to GitHub (claude-workflow#13) ----------
+export const BODY_EVERY_MS = 3 * 60000;
+
+/** True when the running PR's body may be written again; sooner, it waits for the hook or the next step. */
+export const bodyDue = (lastAt, now = Date.now()) => !lastAt || now - Date.parse(lastAt) >= BODY_EVERY_MS;
+
+/** The label changes a PR needs for `on` to be there and `off` not: no write for what is already so. */
+export const labelChanges = (have = [], on, off) => ({ add: !have.includes(on), remove: have.includes(off) });
+
+/** True when a PR body on GitHub already says this (line endings and outer space aside). */
+export const sameBody = (a, b) => String(a ?? '').replace(/\r\n/g, '\n').trim() === String(b ?? '').replace(/\r\n/g, '\n').trim();
+
+/** Finished issues whose PR line or In Review move GitHub has not taken yet, unless tried within a minute. */
+export const owedReviews = (done = [], now = Date.now()) => done.filter(d => d.owed && now - Date.parse(d.owed.at || 0) >= 60000);
+
+// ---------- checks that can fail (claude-workflow#11) ----------
+/** The checks (config CHECKS: [{ paths, run, name }]) a change to `files` must pass: those whose paths match one. */
+export function checksFor(checks = [], files = []) {
+  return checks.filter(c => !c.paths || files.some(f => new RegExp(c.paths).test(f)));
+}
+
+/**
+ * How long a /loop sprint with nothing left waits: half an hour, and 55 minutes once DRY_AFTER wakes in
+ * a row found nothing new (the prompt cache lasts an hour). It never ends by itself.
+ */
+export const DRY_AFTER = 4;
+export const dryWake = dry => (dry >= DRY_AFTER ? 3300 : 1800);
+
+// ---------- the clarify pass (claude-workflow#17) ----------
+export const CLARIFY_MARK = '<!-- sprint-clarify -->';
+
+/**
+ * The "Assumptions before building" comment, from [{ assumption, answer, source }] for what the repo answers
+ * and [{ assumption, question, default }] for what was asked (question: its number). Throws on a row that says
+ * neither, so nothing is assumed in silence.
+ */
+export function clarifyComment(rows, attribution = '') {
+  if (!Array.isArray(rows) || !rows.length) throw new Error('no assumptions: give a list of { assumption, answer, source } or { assumption, question, default }');
+  const cell = v => String(v ?? '').replace(/\|/g, '\\|').replace(/\s*\n\s*/g, ' ').trim();
+  const lines = [CLARIFY_MARK, '## Assumptions before building', '', '| What the issue leaves open | Built as | Why |', '|---|---|---|'];
+  for (const r of rows) {
+    if (!r?.assumption) throw new Error('a row has no assumption');
+    if (r.answer && r.source) lines.push(`| ${cell(r.assumption)} | ${cell(r.answer)} | ${cell(r.source)} |`);
+    else if (r.question && r.default) lines.push(`| ${cell(r.assumption)} | ${cell(r.default)} (for now) | Asked as decision ${cell(r.question)} on the sprint's PR |`);
+    else throw new Error(`"${cell(r.assumption)}" needs an answer with its source, or a question number with the default built meanwhile`);
+  }
+  lines.push('', 'Say here if one of these is wrong.');
+  if (attribution) lines.push('', attribution);
+  return lines.join('\n');
+}
+
+/** True when an issue of these labels gets a clarify pass before it is built. */
+export const needsClarify = labels => labels.some(l => ['size:M', 'size:L', 'size:XL'].includes(l.name ?? l));
+
+// ---------- a conflict with main (claude-workflow#16) ----------
+export const LOCK_FILE = '.claude/workflow.lock.json';
+
+/** Which side's lock is newer: 'ours', 'theirs', or null when one cannot be read or they are the same version. */
+export function newerLock(ours, theirs) {
+  const version = text => { try { return JSON.parse(text).version.split('.').map(Number); } catch { return null; } };
+  const a = version(ours), b = version(theirs);
+  if (!a || !b) return null;
+  for (let i = 0; i < 3; i++) if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0) ? 'ours' : 'theirs';
+  return null;
+}
+
+/**
+ * What to do about a merge that conflicts in `files`: { take } when only the sync's lock does and one side is
+ * newer (that side is right), else { say }: the message for the person.
+ */
+export function conflictPlan(files, { ours, theirs, synced = [], prefix = '' } = {}) {
+  if (files.length === 1 && files[0] === LOCK_FILE) { const take = newerLock(ours, theirs); if (take) return { take }; }
+  const generated = files.length > 0 && files.every(f => f === LOCK_FILE || synced.includes(f));
+  return { say: `merging origin/main conflicts in ${files.join(', ') || 'files git did not name'}. The merge was undone; nothing changed. ${generated
+    ? `These are all written by claude-workflow's sync: run git merge origin/main, take main's side of each (git checkout --theirs -- <file>), commit, then run the ${prefix ? `${prefix}-workflow-sync skill's check` : 'sync\'s check'}.`
+    : 'Resolve it by hand (git merge origin/main), then start again.'}` };
 }

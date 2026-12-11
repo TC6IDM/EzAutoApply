@@ -39,8 +39,16 @@
 //     Whoever a parent is assigned to owns its sub-issues: every open issue nobody is assigned to
 //     gets the assignees of the nearest assigned parent above it, at any depth (only under #65 if
 //     given). Never replaces an assignee. `start` on a parent and `tidy` run it too.
+//   node .claude/skills/<prefix>-issues/work.mjs device-pass 65 --note "iPhone 15, iOS 26: all three steps"
+//     Someone tried it on a real device (or the live site): the "not yet checked" label (config.mjs
+//     DEVICE_LABEL, put on by `sprint.mjs finish --needs-device`) comes off, DEVICE_CHECKED_LABEL
+//     goes on, and the note is a comment. A closed issue stays closed.
+//   node .claude/skills/<prefix>-issues/work.mjs device-fail 65 --note "what happened, on what"
+//     It did not work there: a bug issue is made that names #65, and #65 keeps its label.
 //   Add --dry to print what would happen without changing anything.
-import { gh as ghRun } from './gh.mjs';
+import { gh as ghRun, ghRateLimited } from './gh.mjs';
+import { readBoard, saveBoard, forgetBoard } from './board-cache.mjs';
+import * as config from './config.mjs';
 
 import { REPO, REPO_NAME, OWNER, PROJECT } from './config.mjs';
 import { READY, AWAITING, readyMoves, isDecided, answeredLabels, parentReviewMoves, isReady, columnFor } from './ready-rules.mjs';
@@ -50,9 +58,9 @@ const [action, numberArg] = args;
 const opt = name => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : undefined; };
 const dry = args.includes('--dry');
 const number = Number(numberArg);
-const gh = list => ghRun(list);
+const gh = (list, options) => ghRun(list, options);
 const ghJson = list => JSON.parse(gh(list));
-const run = (what, list) => { console.log(`${dry ? '[dry] ' : ''}${what}`); if (!dry) gh(list); };
+const run = (what, list, options) => { console.log(`${dry ? '[dry] ' : ''}${what}`); if (!dry) gh(list, options); };
 
 // Whoever a parent is assigned to also owns its sub-issues: every open issue with nobody assigned
 // gets the assignees of the nearest assigned issue above it (any depth). Never replaces or removes
@@ -164,7 +172,7 @@ if (action === 'tidy') {
     for (const item of project.items.nodes) {
       const status = item.fieldValueByName?.name;
       if (item.content?.state !== 'CLOSED' || status === 'Done') continue;
-      run(`#${item.content.number}: ${status || 'no status'} -> Done`, ['project', 'item-edit', '--id', item.id, '--project-id', project.id, '--field-id', project.field.id, '--single-select-option-id', done.id]);
+      run(`#${item.content.number}: ${status || 'no status'} -> Done`, ['project', 'item-edit', '--id', item.id, '--project-id', project.id, '--field-id', project.field.id, '--single-select-option-id', done.id], { repeatable: true });
       moved += 1;
     }
     after = project.items.pageInfo.hasNextPage ? project.items.pageInfo.endCursor : null;
@@ -212,7 +220,7 @@ function archiveFinishedFamilies() {
     for (const item of items.nodes) {
       const issue = item.content;
       if (item.isArchived || !issue?.number || !finished(issue)) continue;
-      run(`#${issue.number}: archived (done)`, ['project', 'item-archive', PROJECT, '--owner', OWNER, '--id', item.id]);
+      run(`#${issue.number}: archived (done)`, ['project', 'item-archive', PROJECT, '--owner', OWNER, '--id', item.id], { repeatable: true });
       archived += 1;
     }
     after = items.pageInfo.hasNextPage ? items.pageInfo.endCursor : null;
@@ -222,9 +230,9 @@ function archiveFinishedFamilies() {
 
 // Every action handled below the issue lookup (claude-workflow#5: handoff was missing,
 // so every sprint handoff stopped here with the usage line).
-export const ISSUE_ACTIONS = ['start', 'review', 'done', 'handoff', 'ready'];
+export const ISSUE_ACTIONS = ['start', 'review', 'done', 'handoff', 'ready', 'device-pass', 'device-fail'];
 if (!ISSUE_ACTIONS.includes(action) || !Number.isInteger(number)) {
-  console.error('usage: work.mjs start <issue> [--to <login>] | review <issue> --note "…" | done <issue> --note "…" | handoff <issue> --note "…" | tidy | ready | assign-down [issue]  [--dry]');
+  console.error('usage: work.mjs start <issue> [--to <login>] | review <issue> --note "…" | done <issue> --note "…" | handoff <issue> --note "…" | device-pass <issue> --note "…" | device-fail <issue> --note "…" | tidy | ready | assign-down [issue]  [--dry]');
   process.exit(1);
 }
 
@@ -233,6 +241,17 @@ console.log(`#${issue.number} ${issue.title} (${issue.state})`);
 
 // The issue's card on the board, and the Status field.
 function setStatus(name) {
+  // The ids from an earlier move, when there are any: one write instead of a read and a write (claude-workflow#13).
+  const board = dry ? { items: {} } : readBoard();
+  if (board.projectId && board.items[number] && board.status?.options?.[name]) {
+    try {
+      run(`board: ${name}`, ['project', 'item-edit', '--id', board.items[number], '--project-id', board.projectId, '--field-id', board.status.id, '--single-select-option-id', board.status.options[name]], { repeatable: true });
+      return true;
+    } catch (e) {
+      if (ghRateLimited(`${e.stderr || ''} ${e.message}`)) throw e;
+      forgetBoard(); // the card was archived, or taken off the board and added again: look it up
+    }
+  }
   const q = `query($o:String!,$n:Int!,$r:String!,$i:Int!){
     user(login:$o){ projectV2(number:$n){ id field(name:"Status"){ ... on ProjectV2SingleSelectField { id options { id name } } } } }
     repository(owner:$o,name:$r){ issue(number:$i){ projectItems(first:10, includeArchived:true){ nodes { id isArchived project { number } } } } } }`;
@@ -246,9 +265,10 @@ function setStatus(name) {
   // tidy archives every closed card; a reopened issue's card comes back first
   // (an archived card can't be edited).
   if (item.isArchived) run('board: unarchive', ['project', 'item-archive', PROJECT, '--owner', OWNER, '--id', item.id, '--undo']);
+  if (!dry) saveBoard({ projectId: project.id, status: { id: field.id, options: Object.fromEntries(field.options.map(o => [o.name, o.id])) }, items: { [number]: item.id } });
   const option = field.options.find(o => o.name === name);
   if (!option) { console.log(`board: no "${name}" column; add it in the project's settings to use it`); return false; }
-  run(`board: ${name}`, ['project', 'item-edit', '--id', item.id, '--project-id', project.id, '--field-id', field.id, '--single-select-option-id', option.id]);
+  run(`board: ${name}`, ['project', 'item-edit', '--id', item.id, '--project-id', project.id, '--field-id', field.id, '--single-select-option-id', option.id], { repeatable: true });
   return true;
 }
 
@@ -288,8 +308,33 @@ if (action === 'start') {
   const note = opt('note');
   if (!note) { console.error('review needs --note "what changed, where, and the PR"'); process.exit(1); }
   if (issue.state !== 'OPEN') run('reopen', ['issue', 'reopen', String(number), '--repo', REPO]);
-  run('comment', ['issue', 'comment', String(number), '--repo', REPO, '--body', `**Done, waiting for the merge.** ${note}`]);
+  // The card first, the comment last: a run that died half way is run again, and never comments twice.
   setStatus('In Review');
+  run('comment', ['issue', 'comment', String(number), '--repo', REPO, '--body', `**Done, waiting for the merge.** ${note}`]);
+} else if (action === 'device-pass' || action === 'device-fail') {
+  const note = opt('note');
+  const [owed] = config.DEVICE_LABEL || [];
+  if (!owed) { console.error('config.mjs names no DEVICE_LABEL: [name, colour, description]'); process.exit(1); }
+  if (!note) { console.error(`${action} needs --note "the device, and what you saw"`); process.exit(1); }
+  const has = ghJson(['issue', 'view', String(number), '--repo', REPO, '--json', 'labels']).labels.map(l => l.name);
+  if (action === 'device-pass') {
+    const [name, color, about] = config.DEVICE_CHECKED_LABEL || ['device:checked', '0e8a16', 'Seen working on a real device'];
+    run(`label ${name}`, ['label', 'create', name, '--repo', REPO, '--color', color, '--description', about, '--force']);
+    run(`${has.includes(owed) ? `${owed} off, ` : ''}${name} on`, ['issue', 'edit', String(number), '--repo', REPO, '--add-label', name, ...(has.includes(owed) ? ['--remove-label', owed] : [])]);
+    run('comment', ['issue', 'comment', String(number), '--repo', REPO, '--body', `**Checked on a real device.** ${note}`]);
+  } else {
+    const labels = ['type:bug', ...has.filter(l => /^(platform|area|size|P\d$)/.test(l))].filter(l => config.LABELS?.[l] || has.includes(l));
+    const body = `Found while checking #${number} on a real device.\n\n${note}\n\n- [ ] Fixed\n- [ ] #${number} checked again (\`work.mjs device-pass ${number}\`)`;
+    const title = `${issue.title}: fails on a real device`;
+    console.log(`${dry ? '[dry] ' : ''}new bug: ${title} (${labels.join(', ')})`);
+    if (!dry) {
+      const url = gh(['issue', 'create', '--repo', REPO, '--title', title, '--body', body, ...labels.flatMap(l => ['--label', l])]);
+      const bug = url.match(/\/issues\/(\d+)/)?.[1];
+      if (PROJECT) { try { gh(['project', 'item-add', PROJECT, '--owner', OWNER, '--url', url]); } catch (e) { console.log(`(add #${bug} to the board by hand: ${String(e.message).split('\n')[0]})`); } }
+      run('comment', ['issue', 'comment', String(number), '--repo', REPO, '--body', `**Failed on a real device:** #${bug}. ${note}`]);
+      console.log(`#${bug}: ${url}`);
+    }
+  }
 } else if (action === 'ready') {
   const { status, item } = readyFacts();
   // --release: a sprint let go of it (skip), so In Progress no longer holds it.

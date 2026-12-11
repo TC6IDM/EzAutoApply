@@ -1,7 +1,10 @@
 // A sprint (config.mjs NAME): Claude works GitHub issues one after another and checkpoints
 // (push, the PR brought up to date, issue notes) before the 5-hour or weekly usage limit runs out. See SKILL.md.
 //
-//   node .claude/skills/<prefix>-sprint/sprint.mjs start [--mine] [--small-at 80] [--new-at 94] [--stop-at 96] [--keep-going] [--autocompact [tokens]]   (on Fable the three default to 70 / 82 / 88)
+//   node .claude/skills/<prefix>-sprint/sprint.mjs start [--mine] [--small-at 80] [--new-at 94] [--stop-at 96] [--keep-going] [--loop] [--autocompact [tokens]]   (on Fable the three default to 70 / 82 / 88)
+//       --keep-going: takes everything it can (below). --loop: the person's message started with
+//       /loop, so the sprint waits out resets and wakes itself; without it, it ends at the limit or
+//       when nothing is left, keep-going or not (claude-workflow#25).
 //       --autocompact: compact at ~200k tokens (or the number given) for this sprint only
 //       (.claude/settings.local.json), put back by `end` (or by the hook if the sprint died).
 //       Without it, compaction is left alone. `compact-window <tokens>|off` by hand.
@@ -33,7 +36,7 @@
 //                         --needs-live: nobody has tried it on a live job site yet. The PR still says Fixes
 //                         (the merge closes it, maintainer 2026-11-12) and adds that it is not yet seen.
 //   ... refresh           Rewrite the running PR's body only (the permission hook uses it to say it waits).
-//   ... wake <seconds>    Run before every ScheduleWakeup of a paused sprint: records the next
+//   ... wake <seconds>    Run before every ScheduleWakeup of a paused --loop sprint (refused without it): records the next
 //                         wake-up and rewrites the PR's top line to name it (each 55-minute wake moves it).
 //   ... checkpoint [--title "…"] [--intro-file f.md] [--wake-in <seconds> | --next-wake <time>] [--reason limit|wind-down|nothing-left|checkpoint]  Rewrite the PR (title,
 //                         Claude's description above the generated part, usage) and take the running label off: CI runs once.
@@ -58,6 +61,8 @@
 //                         Note a question for the checkpoint instead of stopping to ask it. The
 //                         checkpoint posts every open one as one comment on the PR (options, the
 //                         recommended one, the link), and `next` prints the answers under it.
+//   ... clarify N --file <json>  Post "Assumptions before building" on the issue (size:M and up), from
+//                         [{ assumption, answer, source } | { assumption, question, default }].
 //   ... settle N [--why "…"]  Close open question N (as numbered in the posts): it was decided
 //                         elsewhere (on its issue, in chat) and must not be asked again.
 //   ... summary [--final] The PR body as it stands: Fixes lines, in progress, passed over, usage.
@@ -70,7 +75,7 @@
 // The usage figures come from the endpoint Claude Code's /usage reads, with this machine's own
 // Claude login. The token is read from ~/.claude/.credentials.json (or the macOS Keychain),
 // sent only to api.anthropic.com, and never printed or stored anywhere else.
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, mkdirSync, rmSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { homedir, tmpdir, platform } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -80,7 +85,9 @@ import { readAnswer } from '../../hooks/permission-rules.mjs';
 import { ensureKeepAwake } from './keep-awake.mjs';
 
 import { REPO, REPO_NAME, OWNER, PROJECT, MILESTONE_ORDER as MILESTONES, LINKED_REPOS, linkedRepoOf, NAME, PREFIX, NEEDS_LIVE_TEXT } from './repo.mjs';
-import { STALE_HOURS, KEEP_GOING_STALE_HOURS, DEFAULT_SMALL_AT, DEFAULT_NEW_AT, DEFAULT_STOP_AT, DEFAULT_WEEKLY_NEW_AT, DEFAULT_WEEKLY_STOP_AT, FABLE_LINES, LARGE_SESSION_AT, LARGE_WEEKLY_UNDER, DEFAULT_ISSUE_COST, defaultLines, until, judge, isLarge, largeAllowed, averageCost, finishRefusal, takenAway, USAGE_FIELD, MEASURED_AFTER, issueUsage, usageNote, sizeAverages, expectedCost, misSized, readingLine, usageLines, decisionsComment, answersSince, answeredTexts, openQuestions, numberQuestions, nowLine, stopReason, wakeAt, pauseLine, withDone, findStalls, stallSummary, takeable, nothingLeft, TIERS, HANDED_OFF, WATCHED, WATCHED_LABEL, watchedLines, sprintRecord, readRecord, resumableSprint, resumeState } from './verdict.mjs';
+import { STALE_HOURS, LOOP_STALE_HOURS, DEFAULT_SMALL_AT, DEFAULT_NEW_AT, DEFAULT_STOP_AT, DEFAULT_WEEKLY_NEW_AT, DEFAULT_WEEKLY_STOP_AT, FABLE_LINES, LARGE_SESSION_AT, LARGE_WEEKLY_UNDER, DEFAULT_ISSUE_COST, defaultLines, until, judge, isLarge, largeAllowed, averageCost, finishRefusal, takenAway, USAGE_FIELD, MEASURED_AFTER, issueUsage, usageNote, sizeAverages, expectedCost, misSized, readingLine, usageLines, decisionsComment, answersSince, answeredTexts, openQuestions, numberQuestions, nowLine, stopReason, wakeAt, pauseLine, withDone, findStalls, stallSummary, takeable, nothingLeft, TIERS, HANDED_OFF, WATCHED, WATCHED_LABEL, watchedLines, sprintRecord, readRecord, resumableSprint, resumeState, closedSettles, answerPrs, ciResult, bodyDue, labelChanges, sameBody, owedReviews, checksFor, dryWake, DRY_AFTER, clarifyComment, needsClarify, LOCK_FILE, conflictPlan } from './verdict.mjs';
+// Values a repo may leave out of its config.mjs (DEVICE_LABEL, CHECKS): read by name, so none is an error.
+import * as config from './repo.mjs';
 const DIR = join(tmpdir(), `${PREFIX}-sprint`);
 const STATE = join(DIR, 'state.json');
 const CACHE = join(DIR, 'usage.json');
@@ -97,10 +104,16 @@ const flag = name => args.includes(`--${name}`);
 // read-only calls tried again after a stall (claude-workflow#2). Everything else
 // (pushes, work.mjs) gets a limit too, so no step of a sprint can hang for good.
 const { gh: ghRun } = await import(new URL(`../${PREFIX}-issues/gh.mjs`, import.meta.url));
+const { readBoard, saveBoard, forgetBoard } = await import(new URL(`../${PREFIX}-issues/board-cache.mjs`, import.meta.url));
+// A write that comes to the same thing done twice (a body, a label, a card): tried again after a stall too.
+const ghWrite = list => ghRun(list, { quiet: true, repeatable: true });
 const SH_TIMEOUT_MS = 5 * 60000;
 const sh = (cmd, list, quiet) => cmd === 'gh'
   ? ghRun(list, { quiet })
   : execFileSync(cmd, list, { encoding: 'utf8', timeout: SH_TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: 64 << 20, stdio: ['ignore', 'pipe', quiet ? 'ignore' : 'pipe'] }).trim();
+
+// Only a sprint started by a message that begins with /loop waits and wakes (claude-workflow#25).
+const NO_LOOP = 'NO LOOP: this sprint was not started with /loop, so no ScheduleWakeup. Checkpoint, give the summary and the questions, then run `sprint.mjs end`.';
 
 // ---------- state ----------
 // The Inbox at every step between issues (the owner, 2026-11-21): a sprint's
@@ -119,7 +132,7 @@ function readState() {
   try {
     const s = JSON.parse(readFileSync(STATE, 'utf8'));
     const last = Date.parse(s.readings?.at(-1)?.at || s.startedAt);
-    return Date.now() - last > (s.keepGoing ? KEEP_GOING_STALE_HOURS : STALE_HOURS) * 3600e3 ? null : s;
+    return Date.now() - last > (s.loop ? LOOP_STALE_HOURS : STALE_HOURS) * 3600e3 ? null : s;
   } catch { return null; }
 }
 function writeState(s) { mkdirSync(DIR, { recursive: true }); writeFileSync(STATE, JSON.stringify(s, null, 2)); }
@@ -240,18 +253,41 @@ const LABELS = {
 };
 // Puts one sprint label on and the other off. The new one goes on first, so the
 // PR is never without a label in between, and only RUNNING's removal runs CI.
+// Only what changes is written (claude-workflow#13), and over REST, whose limit is apart from the board's.
+// pr: { number, labels } from openPr.
 function sprintLabel(pr, on) {
   const off = on === RUNNING ? CHECKPOINT : RUNNING;
+  const { add, remove } = labelChanges((pr.labels || []).map(l => l.name), on, off);
+  const path = `repos/${REPO}/issues/${pr.number}/labels`;
+  if (add) {
   sh('gh', ['label', 'create', on, '--repo', REPO, '--color', LABELS[on][0], '--description', LABELS[on][1], '--force'], true);
-  sh('gh', ['pr', 'edit', String(pr), '--repo', REPO, '--add-label', on], true);
-  try { sh('gh', ['pr', 'edit', String(pr), '--repo', REPO, '--remove-label', off], true); }
-  catch { /* not on (or taken off by hand) */ }
+    ghWrite(['api', '--method', 'POST', path, '-f', `labels[]=${on}`]);
+  }
+  if (remove) {
+    try { ghWrite(['api', '--method', 'DELETE', `${path}/${encodeURIComponent(off)}`]); }
+    catch { /* taken off by hand meanwhile */ }
+  }
+  pr.labels = [{ name: on }];
 }
 const ATTRIBUTION = '🤖 Generated with [Claude Code](https://claude.com/claude-code)';
 
 function openPr(branch) {
-  const list = JSON.parse(sh('gh', ['pr', 'list', '--repo', REPO, '--head', branch, '--state', 'open', '--json', 'number,url', '--limit', '5']));
+  const list = JSON.parse(sh('gh', ['pr', 'list', '--repo', REPO, '--head', branch, '--state', 'open', '--json', 'number,url,body,labels', '--limit', '5']));
   return list[0] || null;
+}
+
+// The one place the PR's body is written: nothing when it already says this, and over REST.
+// `was`: the body GitHub has, when it was just read.
+function writeBody(s, n, running, { title, was } = {}) {
+  const text = prBody(s, n, running);
+  s.bodyAt = new Date().toISOString();
+  delete s.bodyOwed;
+  if (title || was == null || !sameBody(was, text)) {
+    const file = join(DIR, 'pr.md');
+    writeFileSync(file, text);
+    ghWrite(['api', '--method', 'PATCH', `repos/${REPO}/pulls/${n}`, '-F', `body=@${file}`, ...(title ? ['-f', `title=${title}`] : [])]);
+  }
+  writeState(s);
 }
 
 const percent = v => (v ?? '?') + '%';
@@ -297,6 +333,7 @@ function prBody(s, pr, running) {
   lines.push(...watchedLines((s.leftForWatched || []).filter(w => !listed.has(w.n))));
   // Claude's part done, the rest waits on a person: listed without Fixes, so the merge leaves them open.
   if (s.handedOff?.length) lines.push('', '## Prepared, waiting on a person (these stay open)', ...s.handedOff.map(h => `- #${h.n}${h.title ? ` ${h.title}` : ''}: ${h.why}`));
+  if (s.rules?.length) lines.push('', '## Rules worth keeping', ...s.rules.map(r => `- ${r.rule}${r.n ? ` (from #${r.n})` : ''}`));
   // Each reading says when its windows reset, measured from that reading's own time.
   const usage = usageLines(s.readings, s.resets);
   if (usage.length) lines.push('', ...usage);
@@ -315,7 +352,7 @@ function publish(s, running) {
   const file = join(DIR, 'pr.md');
   let pr = openPr(s.branch);
   // The label goes on before the push, so the push's CI run skips.
-  if (pr && running) sprintLabel(pr.number, RUNNING);
+  if (pr && running) sprintLabel(pr, RUNNING);
   sh('git', ['push', '-u', 'origin', s.branch], true);
   const loose = s.done.filter(d => d.pr == null && !d.repo);
   if (!pr) {
@@ -324,8 +361,8 @@ function publish(s, running) {
     const title = s.title || loose[0].title || `Sprint ${s.branch}`;
     // Draft, label, then ready: a PR opened before its label would run CI at once.
     const url = sh('gh', ['pr', 'create', '--repo', REPO, '--base', 'main', '--head', s.branch, '--draft', '--title', title, '--body-file', file]);
-    pr = { number: Number(url.match(/\/pull\/(\d+)/)[1]), url };
-    if (running) sprintLabel(pr.number, RUNNING);
+    pr = { number: Number(url.match(/\/pull\/(\d+)/)[1]), url, labels: [] };
+    if (running) sprintLabel(pr, RUNNING);
     sh('gh', ['pr', 'ready', String(pr.number), '--repo', REPO], true);
     if (s.intro?.pr == null && s.intro) s.intro.pr = pr.number;     // written before this PR existed
     else if (s.intro && s.intro.pr !== pr.number) delete s.intro;  // written for a PR already merged
@@ -333,11 +370,8 @@ function publish(s, running) {
   for (const d of loose) d.pr = pr.number;
   s.pr = pr.number;
   writeState(s);
-  writeFileSync(file, prBody(s, pr.number, running));
-  const edit = ['pr', 'edit', String(pr.number), '--repo', REPO, '--body-file', file];
-  if (!running && s.title) edit.push('--title', s.title);
-  sh('gh', edit);
-  if (!running) sprintLabel(pr.number, CHECKPOINT); // RUNNING comes off: CI runs once
+  writeBody(s, pr.number, running, { title: running ? null : s.title, was: pr.body });
+  if (!running) sprintLabel(pr, CHECKPOINT); // RUNNING comes off: CI runs once
   return pr.number;
 }
 
@@ -428,11 +462,23 @@ function boardItems() {
   return boardItemsRead ??= JSON.parse(sh('gh', ['project', 'item-list', PROJECT, '--owner', OWNER, '--limit', '1000', '--format', 'json'])).items;
 }
 // [{ n, size, usage }] for the board's issues (the field keys are the lowercased field names).
-function boardUsage() {
+// The averages move slowly, so `next` reads them from the last two hours' listing (claude-workflow#13);
+// `fresh` (the `sizes` command) lists the board again.
+function boardUsage(fresh = false) {
+  const kept = readBoard().usage;
+  if (!fresh && kept && Date.now() - kept.at < 2 * 3600e3) return kept.rows;
   const key = USAGE_FIELD.toLowerCase();
-  return boardItems().filter(i => i.content?.number).map(i => ({ n: i.content.number, size: i.size ?? null, usage: typeof i[key] === 'number' ? i[key] : null }));
+  const rows = boardItems().filter(i => i.content?.number).map(i => ({ n: i.content.number, size: i.size ?? null, usage: typeof i[key] === 'number' ? i[key] : null }));
+  saveBoard({ usage: { at: Date.now(), rows }, items: Object.fromEntries(boardItems().filter(i => i.content?.number && i.id && (!i.content.repository || i.content.repository === REPO)).map(i => [i.content.number, i.id])) });
+  return rows;
 }
 function setBoardUsage(n, value) {
+  const board = readBoard();
+  const note = () => { const u = readBoard().usage; if (u) saveBoard({ usage: { ...u, rows: u.rows.map(r => (r.n === n ? { ...r, usage: value } : r)) } }); };
+  if (board.projectId && board.usageField && board.items[n]) {
+    try { ghWrite(['project', 'item-edit', '--id', board.items[n], '--project-id', board.projectId, '--field-id', board.usageField, '--number', String(value)]); note(); return true; }
+    catch { forgetBoard(); }
+  }
   const fields = JSON.parse(sh('gh', ['project', 'field-list', PROJECT, '--owner', OWNER, '--format', 'json', '--limit', '50'])).fields;
   let field = fields.find(f => f.name === USAGE_FIELD);
   if (!field) field = JSON.parse(sh('gh', ['project', 'field-create', PROJECT, '--owner', OWNER, '--name', USAGE_FIELD, '--data-type', 'NUMBER', '--format', 'json']));
@@ -440,6 +486,8 @@ function setBoardUsage(n, value) {
   if (!item) return false;
   const projectId = sh('gh', ['project', 'view', PROJECT, '--owner', OWNER, '--format', 'json', '--jq', '.id']);
   sh('gh', ['project', 'item-edit', '--id', item.id, '--project-id', projectId, '--field-id', field.id, '--number', String(value)]);
+  saveBoard({ projectId, usageField: field.id, items: { [n]: item.id } });
+  note();
   return true;
 }
 
@@ -625,6 +673,95 @@ function lateAnswers(s) {
   return said;
 }
 
+// The checkpoint's CI run, read on the next wake (claude-workflow#12): REST, read-only, and quiet when the
+// repo has no CI. A failure is said on every `next` and `budget` until a commit lands after it.
+function ciNews(s) {
+  const c = s?.ciCheck;
+  if (!c || s.external) return;
+  let head, runs;
+  try { head = sh('git', ['rev-parse', 'HEAD'], true); } catch { return; }
+  if (head !== c.sha && c.told) { delete s.ciCheck; writeState(s); return; }
+  try { runs = JSON.parse(sh('gh', ['api', `repos/${REPO}/commits/${c.sha}/check-runs?per_page=100`], true)).check_runs; } catch { return; }
+  const r = ciResult(runs);
+  if (r.state === 'none') { if (Date.now() - Date.parse(c.at) > 30 * 60000) { delete s.ciCheck; writeState(s); } return; }
+  console.log(r.line);
+  if (r.state === 'failed') { console.log(`Fix it before taking a new issue: on this branch, as its own commit ("CI: <what was wrong>"), then carry on. The PR is #${c.pr}.`); c.told = true; }
+  if (r.state === 'passed') delete s.ciCheck;
+  writeState(s);
+}
+
+// What GitHub has still to be told about a finished issue: the push, its PR line and its In Review move.
+// `finish` records it before it starts, so a refusal half way loses nothing (claude-workflow#13).
+function land(s, entry) {
+  const { note, url, usage: used } = entry.owed;
+  let at;
+  if (entry.repo) {
+    // That repo's branch and PR (#57); this repo's PR then lists it under "In <name>".
+    const linked = s.linked[entry.repo];
+    const pr = publishLinked(s, entry.repo, true);
+    console.log(`pushed ${linked.branch} in ${entry.repo}; ${linked.repo}#${pr} updated`);
+    try { const own = publish(s, true); if (own) console.log(`${REPO_NAME} PR #${own} now lists it`); } catch (e) { console.log(`(could not update this repo's PR: ${String(e.message).split('\n')[0]})`); }
+    at = `${linked.repo}#${pr}`;
+  } else if (s.external) {
+    // The commit and its PR are the other repo's (already pushed there, under
+    // that repo's own rule); here only the card moves, with the PR's address.
+    at = url;
+  } else {
+    // Straight onto the PR and into In Review (maintainer, 2026-11-13), not at the checkpoint.
+    const pr = publish(s, true);
+    console.log(`pushed; PR #${pr} updated ("${RUNNING}": CI waits for the checkpoint)`);
+    at = `PR #${pr}`;
+  }
+  if (entry.reviewed) console.log(`#${entry.n}: In Review already (an earlier finish got that far)`);
+  else {
+    const work = join(sh('git', ['rev-parse', '--show-toplevel']), '.claude', 'skills', `${PREFIX}-issues`, 'work.mjs');
+    console.log(sh(process.execPath, [work, 'review', String(entry.n), '--note', `${note}; ${at}${used ? `; ${used}` : ''}`]));
+    entry.reviewed = true;
+  }
+  delete entry.owed;
+  writeState(s);
+}
+
+/** land(), with a refusal kept for later instead of thrown: true when GitHub has everything. */
+function tryLand(s, entry) {
+  try { land(s, entry); return true; }
+  catch (e) {
+    entry.owed.at = new Date().toISOString();
+    writeState(s);
+    console.log(`OWED: #${entry.n} is committed and recorded, but GitHub did not take the rest (${String(e.stderr || e.message).trim().split('\n')[0]}). The next \`next\`, \`finish\` or \`checkpoint\` picks it up where it stopped; carry on.`);
+    return false;
+  }
+}
+
+// Earlier finishes GitHub had refused, tried again; the first refusal stops it until the next step.
+function settleOwed(s) {
+  if (!s) return;
+  for (const entry of owedReviews(s.done)) { if (!tryLand(s, entry)) break; console.log(`#${entry.n}: caught up on GitHub`); }
+}
+
+// The repo's own checks (config CHECKS, claude-workflow#11): what the issue's commit touched decides which run.
+// Returns null when they passed, else what to say.
+function failedCheck(s, n) {
+  const all = config.CHECKS || [];
+  if (!all.length) return null;
+  const sha = sh('git', ['log', '-1', '--no-merges', '--format=%H']);
+  if (s.checked === sha) return null;
+  const files = sh('git', ['show', '--name-only', '--format=', sha]).split('\n').filter(Boolean);
+  for (const c of checksFor(all, files)) {
+    const began = Date.now();
+    const r = spawnSync(c.run, { shell: true, cwd: repoRoot(), encoding: 'utf8', timeout: (c.minutes || 10) * 60000, maxBuffer: 64 << 20 });
+    const name = c.name || c.run;
+    if (r.status !== 0) {
+      const said = `${r.stdout || ''}${r.stderr || ''}`.trim().slice(-3000);
+      return `#${n}: the check "${name}" ${r.error?.code === 'ETIMEDOUT' ? `did not end in ${c.minutes || 10} min` : 'failed'}, so it is not finished (config.mjs CHECKS):\n${said}\nFix only what failed and put it in the issue's own commit (nothing is pushed yet), then finish again. If the failure is not this issue's: --unchecked "<why>", which goes into the In Review note.`;
+    }
+    console.log(`check "${name}": passed (${Math.round((Date.now() - began) / 1000)} s)`);
+  }
+  s.checked = sha;
+  writeState(s);
+  return null;
+}
+
 // ---------- commands ----------
 const s = readState();
 // While a sprint is on, the machine keeps working with its screens off (keep-awake.mjs).
@@ -681,6 +818,9 @@ if (action === 'budget') {
       process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: `[${PREFIX}-sprint] ${what}` } }));
       process.exit(0);
     }
+    if (s.bodyOwed && s.pr && !s.external && bodyDue(s.bodyAt)) {
+      try { writeBody(s, s.pr, !s.pausedAt); } catch { s.bodyAt = new Date().toISOString(); writeState(s); } // the next finish writes it
+    }
     const u = await usage(120);
     const j = judge(u, s);
     if (j.verdict === 'GO') process.exit(0);
@@ -704,11 +844,13 @@ if (action === 'budget') {
   const j = judge(u, s);
   if (s) { record(s, u, 'budget'); writeState(s); }
   dropIfLost(s);
+  ciNews(s);
   console.log(j.line);
   if (j.verdict !== 'GO' && j.verdict !== 'SMALL' && j.resumeInSeconds !== null) {
     console.log(`the ${j.binding} limit resets in ${Math.round(j.resumeInSeconds / 60)} min (resumeInSeconds=${j.resumeInSeconds})`);
     const delay = Math.max(60, Math.min(3300, j.resumeInSeconds));
-    if (s?.keepGoing) console.log(`WAKE: run \`sprint.mjs wake ${delay}\`, then ScheduleWakeup delaySeconds=${delay} (the PR then names the next wake-up)`);
+    if (s && !s.loop) console.log(NO_LOOP);
+    else if (s) console.log(`WAKE: run \`sprint.mjs wake ${delay}\`, then ScheduleWakeup delaySeconds=${delay} (the PR then names the next wake-up)`);
   }
   // A keep-going wake that only reads the budget still sees the Inbox (PTrainr, 2026-11-16).
   console.log(inboxLine('Do the Inbox pass before taking an issue (unless STOP).'));
@@ -805,7 +947,7 @@ if (action === 'precompact') {
   writeState(s);
   console.log([
     `A /${PREFIX}-sprint is running. In the summary, keep exactly:`,
-    `- the sprint: branch ${s.branch}; issues done ${s.done.map(d => `#${d.n}`).join(' ') || 'none'}; skipped ${s.skipped.map(d => `#${d.n}`).join(' ') || 'none'}${s.queue?.length ? `; named first ${s.queue.map(n => `#${n}`).join(' ')}${s.only ? ' (only these)' : ''}` : ''}${s.mine ? '; --mine' : ''}${s.takeFrom?.length ? `; also taking ${s.takeFrom.join(', ')}'s issues` : ''}${s.keepGoing ? '; keep going' : ''}`,
+    `- the sprint: branch ${s.branch}; issues done ${s.done.map(d => `#${d.n}`).join(' ') || 'none'}; skipped ${s.skipped.map(d => `#${d.n}`).join(' ') || 'none'}${s.queue?.length ? `; named first ${s.queue.map(n => `#${n}`).join(' ')}${s.only ? ' (only these)' : ''}` : ''}${s.mine ? '; --mine' : ''}${s.takeFrom?.length ? `; also taking ${s.takeFrom.join(', ')}'s issues` : ''}${s.keepGoing ? '; keep going' : ''}${s.loop ? '; under /loop (it waits out resets)' : '; not under /loop (it ends at the limit, no ScheduleWakeup)'}`,
     `- the issue in progress${s.current ? ` (#${s.current.n})` : ''}: which of its boxes are done, every file changed and why, what was tried and failed, the checks still to run, and the next step`,
     '- any decision or instruction the person gave during the sprint, word for word',
     'Drop: tool output and file contents from issues already committed, and budget readings (sprint.mjs status has them).',
@@ -829,7 +971,7 @@ if (action === 'aftercompact') {
 // `lines [--model <id>]`: the lines `start` would choose now, and why. Changes nothing.
 if (action === 'sizes') {
   // The measured cost of each size, from the board's "Usage %" (#49), and issues whose label looks wrong.
-  const rows = boardUsage();
+  const rows = boardUsage(true);
   const averages = sizeAverages(rows);
   const measured = rows.filter(r => r.usage !== null).length;
   if (!measured) { console.log(`No issue has a ${USAGE_FIELD} yet: \`finish\` sets it for each issue a sprint finishes.`); process.exit(0); }
@@ -852,10 +994,26 @@ if (action === 'lines') {
 
 // Brings origin/main into the sprint branch; a conflict is undone and named, never left half merged.
 function mergeMain(branch) {
-  try { sh('git', ['merge', '--no-edit', 'origin/main']); }
+  try { sh('git', ['merge', '--no-edit', 'origin/main'], true); return; }
   catch (e) {
-    try { sh('git', ['merge', '--abort'], true); } catch {}
-    console.log(`${branch}: merging origin/main conflicts; resolve it by hand (git merge origin/main), then start again.\n${String(e.message).split('\n').slice(0, 6).join('\n')}`);
+    let files = [];
+    try { files = sh('git', ['diff', '--name-only', '--diff-filter=U'], true).split('\n').filter(Boolean); } catch { /* no merge got that far */ }
+    const side = k => { try { return sh('git', ['show', `:${k}:${LOCK_FILE}`], true); } catch { return null; } };
+    const ours = side(2), theirs = side(3);
+    const plan = conflictPlan(files, { ours, theirs, prefix: PREFIX,
+      synced: [ours, theirs].flatMap(t => { try { return Object.keys(JSON.parse(t).files || {}); } catch { return []; } }) });
+    if (plan.take) {
+      // Both sides synced the library; the newer sync's lock is the right one (claude-workflow#16).
+      try {
+        sh('git', ['checkout', `--${plan.take}`, '--', LOCK_FILE], true);
+        sh('git', ['add', LOCK_FILE], true);
+        sh('git', ['commit', '--no-edit'], true);
+        console.log(`${branch}: origin/main merged; only ${LOCK_FILE} conflicted, and the newer one (${plan.take === 'ours' ? 'this branch\'s' : 'main\'s'}) was kept`);
+        return;
+      } catch { plan.say = `merging origin/main conflicts in ${LOCK_FILE}. The merge was undone; nothing changed. Run git merge origin/main, keep the newer lock, commit, then start again.`; }
+    }
+    try { sh('git', ['merge', '--abort'], true); } catch { /* it never started */ }
+    console.log(`${branch}: ${files.length ? plan.say : `git merge origin/main failed (${String(e.stderr || e.message).trim().split('\n')[0]}); nothing was merged.`}`);
     process.exit(2);
   }
 }
@@ -869,7 +1027,17 @@ function findOpenSprint() {
 }
 
 if (action === 'start') {
-  if (s) { console.log(`A sprint is already on: ${s.branch}, started ${s.startedAt}. Carry on with it, or run "end" first.`); process.exit(1); }
+  if (s) {
+    console.log(`A sprint is already on: ${s.branch}, started ${s.startedAt}. Carry on with it, or run "end" first.`);
+    // Each command decides it afresh: a paused /loop sprint picked up by a plain command stops looping, and the other way about.
+    if (Boolean(s.loop) !== flag('loop')) {
+      s.loop = flag('loop');
+      delete s.nextWake;
+      writeState(s);
+      console.log(s.loop ? 'It now waits out resets (--loop).' : 'It no longer loops: this command did not start with /loop, so it ends at the limit or when nothing is left. (If this was a ScheduleWakeup firing and not a message the person typed, run `start --loop` to put it back.)');
+    }
+    process.exit(1);
+  }
   const dirty = sh('git', ['status', '--porcelain']);
   if (dirty) { console.log(`The working tree has changes; a sprint starts clean so its PR holds only its own work:\n${dirty}`); process.exit(2); }
   // The lines: a named flag wins; the rest follow the session's model (#82).
@@ -931,7 +1099,7 @@ if (action === 'start') {
   const queue = expandNamed(parseIssues(opt('issues')));
   if (flag('only') && !queue.length) { console.log('--only needs --issues'); process.exit(1); }
   const avoid = parseIssues(opt('avoid'));
-  let state = { startedAt: new Date().toISOString(), branch, smallAt, newAt, stopAt, weeklyNewAt, weeklyStopAt, keepGoing: flag('keep-going'), greedy: !flag('no-greedy'), mine: flag('mine'), label: opt('label') || null, external, queue, only: flag('only'), avoid, done: [], skipped: [], current: null, readings: [] };
+  let state = { startedAt: new Date().toISOString(), branch, smallAt, newAt, stopAt, weeklyNewAt, weeklyStopAt, keepGoing: flag('keep-going'), loop: flag('loop'), greedy: !flag('no-greedy'), mine: flag('mine'), label: opt('label') || null, external, queue, only: flag('only'), avoid, done: [], skipped: [], current: null, readings: [] };
   record(state, u, 'start');
   if (resumed) {
     state = resumeState(resumed.record, state, resumed.number);
@@ -957,7 +1125,7 @@ if (action === 'start') {
       catch (e) { console.log(`could not set the auto-compact window (${e.message}); compaction stays at its usual point`); }
     }
   }
-  console.log(`sprint on${resumed ? ' again' : ''}: ${external ? `work lands in ${external} (this repo stays on ${branch}, no commits here)` : `branch ${branch} from origin/main`}${queue.length ? `, first ${queue.map(n => `#${n}`).join(' ')}${state.only ? ' and nothing else' : ''}` : ''}${state.mine ? ', only issues assigned to you' : ''}${state.label ? `, only issues labelled ${state.label}` : ''}${state.keepGoing ? ', keep going after resets' : ''}`);
+  console.log(`sprint on${resumed ? ' again' : ''}: ${external ? `work lands in ${external} (this repo stays on ${branch}, no commits here)` : `branch ${branch} from origin/main`}${queue.length ? `, first ${queue.map(n => `#${n}`).join(' ')}${state.only ? ' and nothing else' : ''}` : ''}${state.mine ? ', only issues assigned to you' : ''}${state.label ? `, only issues labelled ${state.label}` : ''}${state.keepGoing ? ', keep going (everything it can take)' : ''}${state.loop ? ', looping: waits out resets' : ', no loop: ends at the limit or when nothing is left'}`);
   console.log(inboxLine('Do the Inbox pass before the first issue.'));
   process.exit(0);
 }
@@ -982,6 +1150,8 @@ async function listNext(s) {
     return;
   }
   dropIfLost(s);
+  ciNews(s);
+  settleOwed(s);
   const u = await usage(30);
   const j = judge(u, s);
   const mine = Boolean(s?.mine || flag('mine'));
@@ -1004,21 +1174,24 @@ async function listNext(s) {
   console.log(j.line);
   // Every pass of the loop starts with the Inbox (the owner, 2026-11-17): a
   // comment waiting there becomes issues before anything is chosen.
-  console.log(inboxLine('Log them first (inbox.mjs pending), then run next again.'));
+  const inbox = inboxLine('Log them first (inbox.mjs pending), then run next again.');
+  console.log(inbox);
   // Answers to the last checkpoint's questions: the comments under
   // that post on the sprint's PR are the maintainer's decisions. Act on each
   // (unskip and build, or record it on its issue) and say so in the next finish note.
   if (s && !s.external) {
     try {
-      const at = s.pr ?? openPr(s.branch)?.number;
-      if (at) {
+      // The PR in hand, and any earlier one of this sprint that still holds an unanswered question (claude-workflow#10).
+      const threads = answerPrs(s.questions, s.pr ?? openPr(s.branch)?.number ?? null);
+      const seenBefore = s.answersSeen ?? null;
+      for (const at of threads) {
         const comments = JSON.parse(sh('gh', ['pr', 'view', String(at), '--repo', REPO, '--json', 'comments'], true)).comments
           .map(c => ({ author: c.author?.login, association: c.authorAssociation, at: c.createdAt, body: c.body, url: c.url }));
-        const answers = answersSince(comments, s.answersSeen ?? null);
+        const answers = answersSince(comments, seenBefore);
         if (answers.length) {
           console.log(`ANSWERS on PR #${at} to the checkpoint's questions: act on them before choosing (unskip, build, or note them on the issue):`);
           for (const a of answers) console.log(`  ${a.author} (${new Date(a.at).toLocaleString()}): ${a.body.trim().replace(/\s+/g, ' ').slice(0, 600)}  ${a.url}`);
-          s.answersSeen = answers.at(-1).at;
+          s.answersSeen = [s.answersSeen, answers.at(-1).at].filter(Boolean).sort().at(-1);
           writeState(s);
         }
       }
@@ -1046,7 +1219,14 @@ async function listNext(s) {
   // Done only when nothing on the board can be worked on (the owner, 2026-11-22).
   if (!list.length) console.log(rest.length || first.length ? 'Nothing that fits the room left now.' : nothingLeft(found.left));
   // The PR's status line says "work done" at the checkpoint when nothing was left (not when only room ran out).
-  if (s && !list.length && !rest.length && !first.length && j.verdict === 'GO') { s.nothingLeftAt = new Date().toISOString(); writeState(s); }
+  if (s && !list.length && !rest.length && !first.length && j.verdict === 'GO') {
+    s.nothingLeftAt = new Date().toISOString();
+    // Looks in a row that found nothing new: the wait grows, it never ends by itself (claude-workflow#11).
+    s.dry = inbox.startsWith('INBOX:') ? 0 : (s.dry || 0) + 1;
+    writeState(s);
+    if (!s.loop) console.log(NO_LOOP);
+    else console.log(`WAKE: run \`sprint.mjs wake ${dryWake(s.dry)}\`, then ScheduleWakeup delaySeconds=${dryWake(s.dry)}${s.dry >= DRY_AFTER ? ` (nothing new in ${s.dry} looks in a row, so it waits longer)` : ''}`);
+  } else if (s?.dry && list.length) { delete s.dry; writeState(s); }
 }
 if (action === 'next') {
   await listNext(s);
@@ -1111,6 +1291,10 @@ if (action === 'begin' || action === 'finish' || action === 'skip') {
     const subject = dirty ? '' : sh('git', [...at, 'log', '-1', '--no-merges', '--format=%s']); // a merge of main may sit on top
     const refused = finishRefusal({ n, dirty, subject, note: opt('note') });
     if (refused) { console.log(refused.why); process.exit(refused.code); }
+    if (!s.external && !linked && !opt('unchecked')) {
+      const failed = failedCheck(s, n);
+      if (failed) { console.log(failed); process.exit(9); }
+    }
     // Still this sprint's? Someone may have taken, built and merged it while the sprint was
     // paused; finishing would push a duplicate and reopen the closed issue (work.mjs review).
     let lost = null;
@@ -1160,9 +1344,9 @@ if (action === 'begin' || action === 'finish' || action === 'skip') {
       process.exit(4);
     }
   }
-  if (action === 'begin') delete s.nothingLeftAt;
+  if (action === 'begin') { delete s.nothingLeftAt; delete s.dry; }
   if (action === 'begin' || action === 'finish') delete s.pausedAt;
-  let beginTitle = null, beginBody = null;
+  let beginTitle = null, beginBody = null, beginClarify = false;
   const u = await usage(30);
   if (action === 'begin') {
     const b = judge(u, s);
@@ -1171,6 +1355,7 @@ if (action === 'begin' || action === 'finish' || action === 'skip') {
     beginTitle = viewed.title || null;
     beginBody = viewed.body || '';
     const sizes = viewed.labels.map(l => l.name);
+    beginClarify = needsClarify(sizes);
     // --asked: the person asked for this issue now (maintainer, 2026-11-14), so the
     // fresh-window rule gives way; keep-going and the weekly room still hold.
     if (isLarge(sizes)) { const large = largeAllowed(u, s, flag('asked')); if (!large.ok) { console.log(`${b.line}\n#${n}: ${large.why}.`); process.exit(6); } }
@@ -1181,7 +1366,7 @@ if (action === 'begin' || action === 'finish' || action === 'skip') {
   }
   record(s, u, `${action} #${n}`);
   const used = u.error ? null : u.session;
-  if (action === 'begin') s.current = { n, title: beginTitle, tier: beginTier, owners: beginOwners, at: new Date().toISOString(), sessionAtStart: used, weeklyAtStart: u.weekly ?? null, repo: linked ? where : null };
+  if (action === 'begin') s.current = { n, title: beginTitle, tier: beginTier, owners: beginOwners, at: new Date().toISOString(), sessionAtStart: used, weeklyAtStart: u.weekly ?? null, repo: linked ? where : null, clarify: beginClarify };
   if (action === 'begin' && linked) {
     console.log(`#${n} is ${where} work: build it in ${linked.worktree} (branch ${linked.branch}), under that repo's CLAUDE.md, never in ${linked.checkout}.`);
     console.log(`Commit there as "<title> (${REPO}#${n})" with git -C "${linked.worktree}"; finish pushes it and opens or updates ${linked.repo}'s PR.`);
@@ -1192,11 +1377,11 @@ if (action === 'begin' || action === 'finish' || action === 'skip') {
     try {
       const pr = openPr(s.branch);
       if (pr) {
-        sprintLabel(pr.number, RUNNING);
+        sprintLabel(pr, RUNNING);
+        // Right after a finish the body was just written: the hook writes the new line a little later (claude-workflow#13).
+        if (bodyDue(s.bodyAt)) writeBody(s, pr.number, true, { was: pr.body });
+        else s.bodyOwed = true;
         writeState(s);
-        const file = join(DIR, 'pr.md');
-        writeFileSync(file, prBody(s, pr.number, true));
-        sh('gh', ['pr', 'edit', String(pr.number), '--repo', REPO, '--body-file', file], true);
       }
     } catch { /* the label and the line are for people watching; never block the work on them */ }
   }
@@ -1224,34 +1409,27 @@ if (action === 'begin' || action === 'finish' || action === 'skip') {
     try { title = sh('gh', ['issue', 'view', String(n), '--repo', REPO, '--json', 'title', '--jq', '.title']); } catch { /* the PR line goes without it */ }
     const again = s.done.find(d => d.n === n && (d.repo || null) === (linked ? where : null));
     s.done = withDone(s.done, { n, title, at: new Date().toISOString(), cost, weeklyCost: took.weekly, ...((flag('needs-live') || flag('needs-device')) && { device: true }), ...(linked && { repo: where }) });
+    const entry = s.done.find(d => d.n === n && (d.repo || null) === (linked ? where : null));
     if (again) console.log(`#${n} was finished before (that run stopped half way): its line is replaced, not repeated${again.reviewed ? ', and its In Review note is not posted twice' : ''}`);
+    entry.owed = { note: `${opt('note')}${opt('unchecked') ? `; checks not passed: ${opt('unchecked')}` : ''}`, url: opt('pr') || null, usage: usageLine };
+    // A recurring mistake becomes a rule while it is fresh (claude-workflow#11).
+    if (opt('rule')) {
+      s.rules = [...(s.rules || []).filter(r => r.rule !== opt('rule')), { n, rule: opt('rule') }];
+      console.log(`rule noted on the PR. Write it where the next sprint reads it (the repo's SKILL.repo.md or CLAUDE.md), in the next commit.`);
+    }
     s.current = null;
     writeState(s);
     console.log(`#${n} done${cost !== null ? `, cost ${cost}% of the 5-hour window` : ''}`);
-    const work = join(sh('git', ['rev-parse', '--show-toplevel']), '.claude', 'skills', `${PREFIX}-issues`, 'work.mjs');
-    const entry = () => s.done.find(d => d.n === n && (d.repo || null) === (linked ? where : null));
-    const review = note => {
-      if (entry()?.reviewed) { console.log(`#${n}: In Review already (an earlier finish got that far)`); return; }
-      console.log(sh(process.execPath, [work, 'review', String(n), '--note', note]));
-      entry().reviewed = true;
-      writeState(s);
-    };
-    if (linked) {
-      // That repo's branch and PR (#57); this repo's PR then lists it under "In <name>".
-      const pr = publishLinked(s, where, true);
-      console.log(`pushed ${linked.branch} in ${where}; ${linked.repo}#${pr} updated`);
-      try { const own = publish(s, true); if (own) console.log(`${REPO_NAME} PR #${own} now lists it`); } catch (e) { console.log(`(could not update this repo's PR: ${String(e.message).split('\n')[0]})`); }
-      review(`${opt('note')}; ${linked.repo}#${pr}${usageLine ? `; ${usageLine}` : ''}`);
-    } else if (s.external) {
-      // The commit and its PR are the other repo's (already pushed there, under
-      // that repo's own rule); here only the card moves, with the PR's address.
-      review(`${opt('note')}; ${opt('pr')}${usageLine ? `; ${usageLine}` : ''}`);
-    } else {
-      // Straight onto the PR and into In Review (maintainer, 2026-11-13), not at the checkpoint.
-      const pr = publish(s, true);
-      console.log(`pushed; PR #${pr} updated ("${RUNNING}": CI waits for the checkpoint)`);
-      review(`${opt('note')}; PR #${pr}${usageLine ? `; ${usageLine}` : ''}`);
+    // The owed check on a device stays findable after the merge closes the issue (claude-workflow#6).
+    const [deviceLabel, color, about] = config.DEVICE_LABEL || [];
+    if (entry.device && deviceLabel) {
+      try {
+        sh('gh', ['label', 'create', deviceLabel, '--repo', REPO, '--color', color || 'fbca04', '--description', about || NEEDS_LIVE_TEXT, '--force'], true);
+        ghWrite(['api', '--method', 'POST', `repos/${REPO}/issues/${n}/labels`, '-f', `labels[]=${deviceLabel}`]);
+        console.log(`labelled ${deviceLabel}: work.mjs device-pass ${n} --note "…" once someone has tried it`);
+      } catch (e) { console.log(`(could not label #${n} ${deviceLabel}: ${String(e.message).split('\n')[0]})`); }
     }
+    tryLand(s, entry);
   }
   if (action === 'skip' && flag('watched')) {
     // The permission hook got no answer (or a no): the label and the PR say it was skipped
@@ -1279,6 +1457,7 @@ if (action === 'begin' || action === 'finish' || action === 'skip') {
     console.log(judge(u, s).line);
     console.log(inboxLine('Log them now, before building this issue (an Inbox pass is between issues, never inside one).'));
     // The issue itself, so building starts without a separate `gh issue view`.
+    if (s.current?.clarify) console.log(`CLARIFY: #${n} is a size:M or larger. Before building, list what it leaves open, answer from the repo what the repo answers, ask the rest (sprint.mjs ask), and post the list: sprint.mjs clarify ${n} --file <json> (SKILL.md, "Clarify").`);
     if (beginBody !== null) console.log(`\n#${n} ${beginTitle ?? ''}\n${beginBody.trim() || '(no description)'}`);
   } else {
     console.log('\nNext:');
@@ -1304,7 +1483,7 @@ if (action === 'unskip' || action === 'take-from') {
 }
 
 if (action === 'status') {
-  console.log(`branch ${s.branch}, started ${new Date(s.startedAt).toLocaleString()}, keep going: ${s.keepGoing ? 'yes' : 'no'}`);
+  console.log(`branch ${s.branch}, started ${new Date(s.startedAt).toLocaleString()}, keep going: ${s.keepGoing ? 'yes' : 'no'}, loop: ${s.loop ? 'yes' : 'no'}`);
   console.log(`done: ${s.done.map(d => `#${d.n}`).join(' ') || 'none'} · skipped: ${s.skipped.map(d => `#${d.n}`).join(' ') || 'none'} · now: ${s.current ? `#${s.current.n}` : 'nothing'}`);
   const r = s.readings.at(-1);
   if (r) console.log(`last reading: 5-hour ${r.session}%, weekly ${r.weekly}% (${r.step})`);
@@ -1326,12 +1505,29 @@ if (action === 'ask') {
   if (!text) { console.log('usage: sprint.mjs ask "<question, with the issue number>" [--options "A | B"] [--recommend B] [--link <url>] [--issue N]'); process.exit(1); }
   const options = opt('options') ? opt('options').split('|').map(o => o.trim()).filter(Boolean) : [];
   const q = { at: new Date().toISOString(), issue: Number(opt('issue')) || s.current?.n || null, text };
+  if (Number(opt('issue'))) q.issueGiven = true; // the decision belongs to that issue: its closing settles it
   if (options.length) q.options = options;
   if (opt('recommend')) q.recommend = opt('recommend');
   if (opt('link')) q.link = opt('link');
   s.questions = numberQuestions([...(s.questions || []), q]);
   writeState(s);
   console.log(`noted as question ${q.n} (${openQuestions(s.questions).length} open; every checkpoint posts all of them until answered). Carry on: take the default or skip the issue.`);
+  process.exit(0);
+}
+
+// `clarify N --file <json>` (claude-workflow#17): the assumptions an M or L issue is built on, as one
+// comment in one format, so the reviewer sees what was assumed and from where.
+if (action === 'clarify') {
+  const n = Number(String(args[1] || '').replace('#', ''));
+  const from = opt('file');
+  if (!Number.isInteger(n) || !n || !from) { console.log('usage: sprint.mjs clarify <issue> --file <json: [{ "assumption", "answer", "source" } or { "assumption", "question": <number from ask>, "default" }]>'); process.exit(1); }
+  let body;
+  try { body = clarifyComment(JSON.parse(readFileSync(from, 'utf8')), ATTRIBUTION); }
+  catch (e) { console.log(`${from}: ${e.message}`); process.exit(1); }
+  const file = join(DIR, 'clarify.md');
+  writeFileSync(file, body);
+  console.log(`assumptions posted on #${n}: ${sh('gh', ['issue', 'comment', String(n), '--repo', REPO, '--body-file', file])}`);
+  if (s.current?.n === n) { s.current.clarify = false; writeState(s); }
   process.exit(0);
 }
 
@@ -1360,9 +1556,7 @@ if (action === 'summary') {
 if (action === 'refresh') {
   const at = s && !s.external ? s.pr ?? openPr(s.branch)?.number : null;
   if (!at) process.exit(0);
-  const file = join(DIR, 'pr.md');
-  writeFileSync(file, prBody(s, at, true));
-  try { sh('gh', ['pr', 'edit', String(at), '--repo', REPO, '--body-file', file], true); } catch { /* the next publish says it */ }
+  try { writeBody(s, at, true); } catch { /* the next publish says it */ }
   process.exit(0);
 }
 
@@ -1371,15 +1565,14 @@ if (action === 'refresh') {
 // every ScheduleWakeup; a paused PR's top line is rewritten to name it.
 if (action === 'wake') {
   if (!s) { console.log('no sprint running'); process.exit(1); }
+  if (!s.loop) { console.log(NO_LOOP); process.exit(1); }
   const seconds = Number(args[1]);
   if (!(seconds > 0)) { console.log('usage: sprint.mjs wake <seconds> (the delaySeconds about to go to ScheduleWakeup)'); process.exit(1); }
   s.nextWake = wakeAt({ wakeIn: String(Math.round(seconds)) });
   writeState(s);
   const at = s.pausedAt && !s.external ? s.pr ?? openPr(s.branch)?.number : null;
   if (at) {
-    const file = join(DIR, 'pr.md');
-    writeFileSync(file, prBody(s, at, false));
-    try { sh('gh', ['pr', 'edit', String(at), '--repo', REPO, '--body-file', file], true); console.log(`next wake-up ${new Date(s.nextWake).toLocaleTimeString()}; PR #${at}'s top line says so`); }
+    try { writeBody(s, at, false); console.log(`next wake-up ${new Date(s.nextWake).toLocaleTimeString()}; PR #${at}'s top line says so`); }
     catch { console.log(`next wake-up ${new Date(s.nextWake).toLocaleTimeString()} (PR #${at} could not be updated)`); }
   } else console.log(`next wake-up ${new Date(s.nextWake).toLocaleTimeString()}`);
   process.exit(0);
@@ -1392,8 +1585,9 @@ if (action === 'checkpoint') {
   if (opt('title')) s.title = opt('title');
   if (opt('intro-file') && !s.external) s.intro = { pr: openPr(s.branch)?.number ?? null, text: readFileSync(opt('intro-file'), 'utf8') };
   // When the paused sprint wakes next, for the PR's last line (claude-workflow#4); none given, none said.
-  s.nextWake = wakeAt({ wakeIn: opt('wake-in'), nextWake: opt('next-wake') });
-  if ((opt('wake-in') || opt('next-wake')) && !s.nextWake) console.log('could not read --wake-in / --next-wake; the PR names no wake');
+  s.nextWake = s.loop ? wakeAt({ wakeIn: opt('wake-in'), nextWake: opt('next-wake') }) : null;
+  if (!s.loop) console.log(NO_LOOP);
+  else if ((opt('wake-in') || opt('next-wake')) && !s.nextWake) console.log('could not read --wake-in / --next-wake; the PR names no wake');
   const u = await usage(30);
   record(s, u, 'checkpoint');
   const jc = judge(u, s);
@@ -1416,23 +1610,25 @@ if (action === 'checkpoint') {
       try { const p = publishLinked(s, name, false); console.log(p ? `${name}: ${l.repo}#${p} checkpointed` : `${name}: nothing finished there`); }
       catch (e) { console.log(`${name}: could not update its PR (${String(e.message).split('\n')[0]})`); }
     }
+    for (const entry of (s.done || []).filter(d => d.owed)) tryLand(s, entry); // what an earlier finish could not tell GitHub
     const pr = publish(s, false);
+    if (pr) { s.ciCheck = { pr, sha: sh('git', ['rev-parse', 'HEAD']), at: new Date().toISOString() }; writeState(s); }
     console.log(pr ? `PR #${pr} checkpointed: title, body and usage updated, "${RUNNING}" off and "${CHECKPOINT}" on, so CI runs once` : 'nothing finished: no PR');
     // Every open question goes onto the PR as one comment, the ones asked before and
     // not answered included (claude-workflow#7); the sprint reads the answers when it resumes (`next`).
     const at = pr ?? openPr(s.branch)?.number;
     let answered = new Set();
-    if (at) {
+    for (const thread of answerPrs(s.questions, at ?? null)) {
       try {
-        const comments = JSON.parse(sh('gh', ['pr', 'view', String(at), '--repo', REPO, '--json', 'comments'], true)).comments
+        const comments = JSON.parse(sh('gh', ['pr', 'view', String(thread), '--repo', REPO, '--json', 'comments'], true)).comments
           .map(c => ({ association: c.authorAssociation, body: c.body }));
-        answered = answeredTexts(comments);
-      } catch { console.log('decisions: the PR\'s comments could not be read; questions answered there may be asked again'); }
+        answered = new Set([...answered, ...answeredTexts(comments)]);
+      } catch { console.log(`decisions: PR #${thread}'s comments could not be read; questions answered there may be asked again`); }
     }
     for (const q of numberQuestions(s.questions || [])) {
       if (!q.answered && answered.has(String(q.text).trim())) q.answered = true;
-      // Its issue closed: decided by the work itself.
-      if (!q.answered && !q.settled && q.issue) {
+      // Its issue closed: decided by the work itself, when the question is about that issue (claude-workflow#10).
+      if (!q.answered && !q.settled && closedSettles(q)) {
         try { if (sh('gh', ['issue', 'view', String(q.issue), '--repo', REPO, '--json', 'state', '--jq', '.state'], true) === 'CLOSED') q.settled = { at: new Date().toISOString(), why: `#${q.issue} closed` }; } catch { /* asked again: better than lost */ }
       }
     }
@@ -1445,7 +1641,7 @@ if (action === 'checkpoint') {
         const url = sh('gh', ['pr', 'comment', String(at), '--repo', REPO, '--body-file', file]);
         const open = openQuestions(s.questions, answered);
         const now = new Date().toISOString();
-        for (const q of open) { q.posted = true; q.firstPosted = q.firstPosted || now; }
+        for (const q of open) { q.posted = true; q.postedOn = at; q.firstPosted = q.firstPosted || now; }
         s.answersSeen = now;
         writeState(s);
         console.log(`decisions: ${open.length} open question${open.length === 1 ? '' : 's'} posted on PR #${at}, every one not yet answered (${url})`);
@@ -1472,9 +1668,7 @@ if (action === 'end') {
     s.status = { reason: 'ended', at: new Date().toISOString() };
     delete s.nextWake;
     try {
-      const file = join(DIR, 'pr.md');
-      writeFileSync(file, prBody(s, open.number, false));
-      sh('gh', ['pr', 'edit', String(open.number), '--repo', REPO, '--body-file', file], true);
+      writeBody(s, open.number, false, { was: open.body });
       console.log(`PR #${open.number}: says the sprint ended`);
     } catch (e) { console.log(`PR #${open.number}: could not say the sprint ended (${String(e.message).split('\n')[0]})`); }
   }
@@ -1489,5 +1683,5 @@ if (action === 'end') {
   process.exit(0);
 }
 
-console.log('usage: sprint.mjs start|budget [--hook]|next|sizes|link [repo]|begin N|finish N --note "…"|checkpoint|ask "…"|skip N --why "…"|wind-down [--undo]|status|summary|stalls [--hours 12] [--min 5]|handoff N --why "…"|end');
+console.log('usage: sprint.mjs start|budget [--hook]|next|sizes|link [repo]|begin N|finish N --note "…"|checkpoint|ask "…"|clarify N --file <json>|skip N --why "…"|wind-down [--undo]|status|summary|stalls [--hours 12] [--min 5]|handoff N --why "…"|end');
 process.exit(1);
