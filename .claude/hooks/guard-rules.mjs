@@ -17,7 +17,7 @@
 
 // The same lines sprint.mjs uses: a sprint left behind stops counting this long after its last step.
 export const STALE_HOURS = 14;
-export const KEEP_GOING_STALE_HOURS = 8 * 24;
+export const LOOP_STALE_HOURS = 8 * 24;
 
 export const isCommit = cmd => /\bgit\b[^|;&]*\bcommit\b/.test(cmd);
 export const isPush = cmd => /\bgit\b[^|;&]*\bpush\b/.test(cmd);
@@ -36,7 +36,7 @@ export function sprintBranch(state, branch, now = Date.now()) {
   if (!state || !branch) return null;
   const last = Date.parse(state.readings?.at(-1)?.at || state.startedAt);
   if (!Number.isFinite(last)) return null;
-  const staleHours = state.keepGoing ? KEEP_GOING_STALE_HOURS : STALE_HOURS;
+  const staleHours = state.loop ? LOOP_STALE_HOURS : STALE_HOURS;
   if (now - last > staleHours * 3600e3) return null;
   if (!String(state.branch).startsWith('sprint/')) return null;
   return branch === state.branch || branch.startsWith('wip/issue-') ? branch : null;

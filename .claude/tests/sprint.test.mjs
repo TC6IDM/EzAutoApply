@@ -303,6 +303,7 @@ test('the PR names the issue being built while the sprint runs, and drops the li
   assert.match(nowLine({ current: null, done: [{ n: 1, at }] }, true), /^\*\*Now:\*\* between issues \(last one finished /);
   assert.equal(nowLine({ current: null, done: [] }, true), '**Now:** between issues');
   assert.match(nowLine(s, false), /^\*\*Status:\*\* ⏸ Checkpointed · no wake-up scheduled · 0 done$/, 'a checkpointed PR says so');
+  assert.match(nowLine({ done: [], status: { reason: 'limit', at }, readings: [{ session: 97, sessionResets: new Date(Date.now() + 3600e3).toISOString() }] }, false), /no wake-up scheduled · 5-hour limit resets [^·]*[AP]M · 0 done$/, 'no /loop: the reset is named, no check-up promised');
   assert.match(nowLine({ current: { n: 5, at: new Date(Date.now() - 125 * 60000).toISOString() } }, true), /2 h 05 min/);
 });
 

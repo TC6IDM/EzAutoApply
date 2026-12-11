@@ -3,7 +3,7 @@
 // these; .claude/tests/sprint.test.mjs tests them.
 
 export const STALE_HOURS = 14;              // a sprint left behind by a crash stops counting this long after its last step
-export const KEEP_GOING_STALE_HOURS = 8 * 24; // a keep-going sprint may wait out a weekly reset (maintainer, 2026-11-13)
+export const LOOP_STALE_HOURS = 8 * 24;     // a /loop sprint may wait out a weekly reset (maintainer, 2026-11-13)
 // The 5-hour window's lines.
 export const DEFAULT_SMALL_AT = 80;         // only size:S issues start at or above this % (maintainer, 2026-11-13)
 export const DEFAULT_NEW_AT = 94;           // no new issue at or above this %
@@ -63,7 +63,7 @@ export function judge(u, s) {
 
 export const isLarge = labels => labels.some(l => (l.name ?? l) === 'size:L' || (l.name ?? l) === 'size:XL');
 export function largeAllowed(u, s, asked = false) {
-  if (!s?.keepGoing) return { ok: false, why: 'size:L only in a keep-going sprint (it waits out a reset and carries on)' };
+  if (!s?.keepGoing) return { ok: false, why: 'size:L only in a keep-going sprint' };
   if (u.error || typeof u.session !== 'number' || typeof u.weekly !== 'number') return { ok: false, why: 'size:L needs a usage reading' };
   if (u.session > LARGE_SESSION_AT && !asked) return { ok: false, why: `size:L starts only in a fresh window (5-hour at most ${LARGE_SESSION_AT}%, now ${u.session}%)` };
   if (u.weekly >= LARGE_WEEKLY_UNDER) return { ok: false, why: `size:L needs weekly room (under ${LARGE_WEEKLY_UNDER}%, now ${u.weekly}%)` };
@@ -388,7 +388,7 @@ export function nowLine(s, running, now = Date.now()) {
     const weekly = (r.weekly ?? -1) > (r.session ?? -1);
     const iso = weekly ? r.weeklyResets : r.sessionResets;
     const when = resetLabel(iso, new Date(now));
-    if (when) resets = `${weekly ? 'weekly limit' : '5-hour limit'} resets ${when}: the check-up then resumes work`;
+    if (when) resets = `${weekly ? 'weekly limit' : '5-hour limit'} resets ${when}${s.nextWake ? ': the check-up then resumes work' : ''}`;
   }
   const done = (s.done || []).filter(d => !d.repo).length;
   const waiting = (s.handedOff || []).length;
@@ -420,7 +420,7 @@ export function wakeAt({ wakeIn, nextWake } = {}, now = Date.now()) {
 export function pauseLine(s) {
   if (s?.ended) return '_The sprint has ended: no wake follows. Whatever is left is listed above; a new sprint picks it up._';
   if (s?.nextWake) return `_The sprint is paused: next wake about ${clock(s.nextWake)} (${new Date(s.nextWake).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })}). Then it reads the answers under its questions and the Inbox, and carries on._`;
-  return '_The sprint has checkpointed: CI runs once on this state. Nothing more arrives unless it resumes after a usage reset._';
+  return '_The sprint has checkpointed: CI runs once on this state. Nothing more arrives until someone starts it again._';
 }
 
 // ---------- finish, run again after it died half way ----------
@@ -716,7 +716,7 @@ export function checksFor(checks = [], files = []) {
 }
 
 /**
- * How long a keep-going sprint with nothing left waits: half an hour, and 55 minutes once DRY_AFTER wakes in
+ * How long a /loop sprint with nothing left waits: half an hour, and 55 minutes once DRY_AFTER wakes in
  * a row found nothing new (the prompt cache lasts an hour). It never ends by itself.
  */
 export const DRY_AFTER = 4;

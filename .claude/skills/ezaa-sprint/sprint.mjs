@@ -1,7 +1,10 @@
 // A sprint (config.mjs NAME): Claude works GitHub issues one after another and checkpoints
 // (push, the PR brought up to date, issue notes) before the 5-hour or weekly usage limit runs out. See SKILL.md.
 //
-//   node .claude/skills/<prefix>-sprint/sprint.mjs start [--mine] [--small-at 80] [--new-at 94] [--stop-at 96] [--keep-going] [--autocompact [tokens]]   (on Fable the three default to 70 / 82 / 88)
+//   node .claude/skills/<prefix>-sprint/sprint.mjs start [--mine] [--small-at 80] [--new-at 94] [--stop-at 96] [--keep-going] [--loop] [--autocompact [tokens]]   (on Fable the three default to 70 / 82 / 88)
+//       --keep-going: takes everything it can (below). --loop: the person's message started with
+//       /loop, so the sprint waits out resets and wakes itself; without it, it ends at the limit or
+//       when nothing is left, keep-going or not (claude-workflow#25).
 //       --autocompact: compact at ~200k tokens (or the number given) for this sprint only
 //       (.claude/settings.local.json), put back by `end` (or by the hook if the sprint died).
 //       Without it, compaction is left alone. `compact-window <tokens>|off` by hand.
@@ -33,7 +36,7 @@
 //                         --needs-live: nobody has tried it on a live job site yet. The PR still says Fixes
 //                         (the merge closes it, maintainer 2026-11-12) and adds that it is not yet seen.
 //   ... refresh           Rewrite the running PR's body only (the permission hook uses it to say it waits).
-//   ... wake <seconds>    Run before every ScheduleWakeup of a paused sprint: records the next
+//   ... wake <seconds>    Run before every ScheduleWakeup of a paused --loop sprint (refused without it): records the next
 //                         wake-up and rewrites the PR's top line to name it (each 55-minute wake moves it).
 //   ... checkpoint [--title "…"] [--intro-file f.md] [--wake-in <seconds> | --next-wake <time>] [--reason limit|wind-down|nothing-left|checkpoint]  Rewrite the PR (title,
 //                         Claude's description above the generated part, usage) and take the running label off: CI runs once.
@@ -82,7 +85,7 @@ import { readAnswer } from '../../hooks/permission-rules.mjs';
 import { ensureKeepAwake } from './keep-awake.mjs';
 
 import { REPO, REPO_NAME, OWNER, PROJECT, MILESTONE_ORDER as MILESTONES, LINKED_REPOS, linkedRepoOf, NAME, PREFIX, NEEDS_LIVE_TEXT } from './repo.mjs';
-import { STALE_HOURS, KEEP_GOING_STALE_HOURS, DEFAULT_SMALL_AT, DEFAULT_NEW_AT, DEFAULT_STOP_AT, DEFAULT_WEEKLY_NEW_AT, DEFAULT_WEEKLY_STOP_AT, FABLE_LINES, LARGE_SESSION_AT, LARGE_WEEKLY_UNDER, DEFAULT_ISSUE_COST, defaultLines, until, judge, isLarge, largeAllowed, averageCost, finishRefusal, takenAway, USAGE_FIELD, MEASURED_AFTER, issueUsage, usageNote, sizeAverages, expectedCost, misSized, readingLine, usageLines, decisionsComment, answersSince, answeredTexts, openQuestions, numberQuestions, nowLine, stopReason, wakeAt, pauseLine, withDone, findStalls, stallSummary, takeable, nothingLeft, TIERS, HANDED_OFF, WATCHED, WATCHED_LABEL, watchedLines, sprintRecord, readRecord, resumableSprint, resumeState, closedSettles, answerPrs, ciResult, bodyDue, labelChanges, sameBody, owedReviews, checksFor, dryWake, DRY_AFTER, clarifyComment, needsClarify, LOCK_FILE, conflictPlan } from './verdict.mjs';
+import { STALE_HOURS, LOOP_STALE_HOURS, DEFAULT_SMALL_AT, DEFAULT_NEW_AT, DEFAULT_STOP_AT, DEFAULT_WEEKLY_NEW_AT, DEFAULT_WEEKLY_STOP_AT, FABLE_LINES, LARGE_SESSION_AT, LARGE_WEEKLY_UNDER, DEFAULT_ISSUE_COST, defaultLines, until, judge, isLarge, largeAllowed, averageCost, finishRefusal, takenAway, USAGE_FIELD, MEASURED_AFTER, issueUsage, usageNote, sizeAverages, expectedCost, misSized, readingLine, usageLines, decisionsComment, answersSince, answeredTexts, openQuestions, numberQuestions, nowLine, stopReason, wakeAt, pauseLine, withDone, findStalls, stallSummary, takeable, nothingLeft, TIERS, HANDED_OFF, WATCHED, WATCHED_LABEL, watchedLines, sprintRecord, readRecord, resumableSprint, resumeState, closedSettles, answerPrs, ciResult, bodyDue, labelChanges, sameBody, owedReviews, checksFor, dryWake, DRY_AFTER, clarifyComment, needsClarify, LOCK_FILE, conflictPlan } from './verdict.mjs';
 // Values a repo may leave out of its config.mjs (DEVICE_LABEL, CHECKS): read by name, so none is an error.
 import * as config from './repo.mjs';
 const DIR = join(tmpdir(), `${PREFIX}-sprint`);
@@ -109,6 +112,9 @@ const sh = (cmd, list, quiet) => cmd === 'gh'
   ? ghRun(list, { quiet })
   : execFileSync(cmd, list, { encoding: 'utf8', timeout: SH_TIMEOUT_MS, killSignal: 'SIGKILL', maxBuffer: 64 << 20, stdio: ['ignore', 'pipe', quiet ? 'ignore' : 'pipe'] }).trim();
 
+// Only a sprint started by a message that begins with /loop waits and wakes (claude-workflow#25).
+const NO_LOOP = 'NO LOOP: this sprint was not started with /loop, so no ScheduleWakeup. Checkpoint, give the summary and the questions, then run `sprint.mjs end`.';
+
 // ---------- state ----------
 // The Inbox at every step between issues (the owner, 2026-11-21): a sprint's
 // start, each begin, finish and checkpoint, and every budget and next, so a
@@ -126,7 +132,7 @@ function readState() {
   try {
     const s = JSON.parse(readFileSync(STATE, 'utf8'));
     const last = Date.parse(s.readings?.at(-1)?.at || s.startedAt);
-    return Date.now() - last > (s.keepGoing ? KEEP_GOING_STALE_HOURS : STALE_HOURS) * 3600e3 ? null : s;
+    return Date.now() - last > (s.loop ? LOOP_STALE_HOURS : STALE_HOURS) * 3600e3 ? null : s;
   } catch { return null; }
 }
 function writeState(s) { mkdirSync(DIR, { recursive: true }); writeFileSync(STATE, JSON.stringify(s, null, 2)); }
@@ -843,7 +849,8 @@ if (action === 'budget') {
   if (j.verdict !== 'GO' && j.verdict !== 'SMALL' && j.resumeInSeconds !== null) {
     console.log(`the ${j.binding} limit resets in ${Math.round(j.resumeInSeconds / 60)} min (resumeInSeconds=${j.resumeInSeconds})`);
     const delay = Math.max(60, Math.min(3300, j.resumeInSeconds));
-    if (s?.keepGoing) console.log(`WAKE: run \`sprint.mjs wake ${delay}\`, then ScheduleWakeup delaySeconds=${delay} (the PR then names the next wake-up)`);
+    if (s && !s.loop) console.log(NO_LOOP);
+    else if (s) console.log(`WAKE: run \`sprint.mjs wake ${delay}\`, then ScheduleWakeup delaySeconds=${delay} (the PR then names the next wake-up)`);
   }
   // A keep-going wake that only reads the budget still sees the Inbox (PTrainr, 2026-11-16).
   console.log(inboxLine('Do the Inbox pass before taking an issue (unless STOP).'));
@@ -940,7 +947,7 @@ if (action === 'precompact') {
   writeState(s);
   console.log([
     `A /${PREFIX}-sprint is running. In the summary, keep exactly:`,
-    `- the sprint: branch ${s.branch}; issues done ${s.done.map(d => `#${d.n}`).join(' ') || 'none'}; skipped ${s.skipped.map(d => `#${d.n}`).join(' ') || 'none'}${s.queue?.length ? `; named first ${s.queue.map(n => `#${n}`).join(' ')}${s.only ? ' (only these)' : ''}` : ''}${s.mine ? '; --mine' : ''}${s.takeFrom?.length ? `; also taking ${s.takeFrom.join(', ')}'s issues` : ''}${s.keepGoing ? '; keep going' : ''}`,
+    `- the sprint: branch ${s.branch}; issues done ${s.done.map(d => `#${d.n}`).join(' ') || 'none'}; skipped ${s.skipped.map(d => `#${d.n}`).join(' ') || 'none'}${s.queue?.length ? `; named first ${s.queue.map(n => `#${n}`).join(' ')}${s.only ? ' (only these)' : ''}` : ''}${s.mine ? '; --mine' : ''}${s.takeFrom?.length ? `; also taking ${s.takeFrom.join(', ')}'s issues` : ''}${s.keepGoing ? '; keep going' : ''}${s.loop ? '; under /loop (it waits out resets)' : '; not under /loop (it ends at the limit, no ScheduleWakeup)'}`,
     `- the issue in progress${s.current ? ` (#${s.current.n})` : ''}: which of its boxes are done, every file changed and why, what was tried and failed, the checks still to run, and the next step`,
     '- any decision or instruction the person gave during the sprint, word for word',
     'Drop: tool output and file contents from issues already committed, and budget readings (sprint.mjs status has them).',
@@ -1020,7 +1027,17 @@ function findOpenSprint() {
 }
 
 if (action === 'start') {
-  if (s) { console.log(`A sprint is already on: ${s.branch}, started ${s.startedAt}. Carry on with it, or run "end" first.`); process.exit(1); }
+  if (s) {
+    console.log(`A sprint is already on: ${s.branch}, started ${s.startedAt}. Carry on with it, or run "end" first.`);
+    // Each command decides it afresh: a paused /loop sprint picked up by a plain command stops looping, and the other way about.
+    if (Boolean(s.loop) !== flag('loop')) {
+      s.loop = flag('loop');
+      delete s.nextWake;
+      writeState(s);
+      console.log(s.loop ? 'It now waits out resets (--loop).' : 'It no longer loops: this command did not start with /loop, so it ends at the limit or when nothing is left. (If this was a ScheduleWakeup firing and not a message the person typed, run `start --loop` to put it back.)');
+    }
+    process.exit(1);
+  }
   const dirty = sh('git', ['status', '--porcelain']);
   if (dirty) { console.log(`The working tree has changes; a sprint starts clean so its PR holds only its own work:\n${dirty}`); process.exit(2); }
   // The lines: a named flag wins; the rest follow the session's model (#82).
@@ -1082,7 +1099,7 @@ if (action === 'start') {
   const queue = expandNamed(parseIssues(opt('issues')));
   if (flag('only') && !queue.length) { console.log('--only needs --issues'); process.exit(1); }
   const avoid = parseIssues(opt('avoid'));
-  let state = { startedAt: new Date().toISOString(), branch, smallAt, newAt, stopAt, weeklyNewAt, weeklyStopAt, keepGoing: flag('keep-going'), greedy: !flag('no-greedy'), mine: flag('mine'), label: opt('label') || null, external, queue, only: flag('only'), avoid, done: [], skipped: [], current: null, readings: [] };
+  let state = { startedAt: new Date().toISOString(), branch, smallAt, newAt, stopAt, weeklyNewAt, weeklyStopAt, keepGoing: flag('keep-going'), loop: flag('loop'), greedy: !flag('no-greedy'), mine: flag('mine'), label: opt('label') || null, external, queue, only: flag('only'), avoid, done: [], skipped: [], current: null, readings: [] };
   record(state, u, 'start');
   if (resumed) {
     state = resumeState(resumed.record, state, resumed.number);
@@ -1108,7 +1125,7 @@ if (action === 'start') {
       catch (e) { console.log(`could not set the auto-compact window (${e.message}); compaction stays at its usual point`); }
     }
   }
-  console.log(`sprint on${resumed ? ' again' : ''}: ${external ? `work lands in ${external} (this repo stays on ${branch}, no commits here)` : `branch ${branch} from origin/main`}${queue.length ? `, first ${queue.map(n => `#${n}`).join(' ')}${state.only ? ' and nothing else' : ''}` : ''}${state.mine ? ', only issues assigned to you' : ''}${state.label ? `, only issues labelled ${state.label}` : ''}${state.keepGoing ? ', keep going after resets' : ''}`);
+  console.log(`sprint on${resumed ? ' again' : ''}: ${external ? `work lands in ${external} (this repo stays on ${branch}, no commits here)` : `branch ${branch} from origin/main`}${queue.length ? `, first ${queue.map(n => `#${n}`).join(' ')}${state.only ? ' and nothing else' : ''}` : ''}${state.mine ? ', only issues assigned to you' : ''}${state.label ? `, only issues labelled ${state.label}` : ''}${state.keepGoing ? ', keep going (everything it can take)' : ''}${state.loop ? ', looping: waits out resets' : ', no loop: ends at the limit or when nothing is left'}`);
   console.log(inboxLine('Do the Inbox pass before the first issue.'));
   process.exit(0);
 }
@@ -1207,7 +1224,8 @@ async function listNext(s) {
     // Looks in a row that found nothing new: the wait grows, it never ends by itself (claude-workflow#11).
     s.dry = inbox.startsWith('INBOX:') ? 0 : (s.dry || 0) + 1;
     writeState(s);
-    if (s.keepGoing) console.log(`WAKE: run \`sprint.mjs wake ${dryWake(s.dry)}\`, then ScheduleWakeup delaySeconds=${dryWake(s.dry)}${s.dry >= DRY_AFTER ? ` (nothing new in ${s.dry} looks in a row, so it waits longer)` : ''}`);
+    if (!s.loop) console.log(NO_LOOP);
+    else console.log(`WAKE: run \`sprint.mjs wake ${dryWake(s.dry)}\`, then ScheduleWakeup delaySeconds=${dryWake(s.dry)}${s.dry >= DRY_AFTER ? ` (nothing new in ${s.dry} looks in a row, so it waits longer)` : ''}`);
   } else if (s?.dry && list.length) { delete s.dry; writeState(s); }
 }
 if (action === 'next') {
@@ -1465,7 +1483,7 @@ if (action === 'unskip' || action === 'take-from') {
 }
 
 if (action === 'status') {
-  console.log(`branch ${s.branch}, started ${new Date(s.startedAt).toLocaleString()}, keep going: ${s.keepGoing ? 'yes' : 'no'}`);
+  console.log(`branch ${s.branch}, started ${new Date(s.startedAt).toLocaleString()}, keep going: ${s.keepGoing ? 'yes' : 'no'}, loop: ${s.loop ? 'yes' : 'no'}`);
   console.log(`done: ${s.done.map(d => `#${d.n}`).join(' ') || 'none'} · skipped: ${s.skipped.map(d => `#${d.n}`).join(' ') || 'none'} · now: ${s.current ? `#${s.current.n}` : 'nothing'}`);
   const r = s.readings.at(-1);
   if (r) console.log(`last reading: 5-hour ${r.session}%, weekly ${r.weekly}% (${r.step})`);
@@ -1547,6 +1565,7 @@ if (action === 'refresh') {
 // every ScheduleWakeup; a paused PR's top line is rewritten to name it.
 if (action === 'wake') {
   if (!s) { console.log('no sprint running'); process.exit(1); }
+  if (!s.loop) { console.log(NO_LOOP); process.exit(1); }
   const seconds = Number(args[1]);
   if (!(seconds > 0)) { console.log('usage: sprint.mjs wake <seconds> (the delaySeconds about to go to ScheduleWakeup)'); process.exit(1); }
   s.nextWake = wakeAt({ wakeIn: String(Math.round(seconds)) });
@@ -1566,8 +1585,9 @@ if (action === 'checkpoint') {
   if (opt('title')) s.title = opt('title');
   if (opt('intro-file') && !s.external) s.intro = { pr: openPr(s.branch)?.number ?? null, text: readFileSync(opt('intro-file'), 'utf8') };
   // When the paused sprint wakes next, for the PR's last line (claude-workflow#4); none given, none said.
-  s.nextWake = wakeAt({ wakeIn: opt('wake-in'), nextWake: opt('next-wake') });
-  if ((opt('wake-in') || opt('next-wake')) && !s.nextWake) console.log('could not read --wake-in / --next-wake; the PR names no wake');
+  s.nextWake = s.loop ? wakeAt({ wakeIn: opt('wake-in'), nextWake: opt('next-wake') }) : null;
+  if (!s.loop) console.log(NO_LOOP);
+  else if ((opt('wake-in') || opt('next-wake')) && !s.nextWake) console.log('could not read --wake-in / --next-wake; the PR names no wake');
   const u = await usage(30);
   record(s, u, 'checkpoint');
   const jc = judge(u, s);

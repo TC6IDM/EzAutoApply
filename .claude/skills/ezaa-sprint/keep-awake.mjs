@@ -10,7 +10,7 @@
 // unless one is already running. The watcher holds the platform's "system
 // required, display may sleep" request and lets go, and exits, once the sprint
 // is no longer live: its state file gone, ended, or quiet for longer than a
-// keep-going wake (so a closed session never keeps the machine up for long).
+// /loop wake (so a closed session never keeps the machine up for long).
 // Quiet means neither the state file nor the heartbeat was written: every
 // sprint.mjs command, the PostToolUse budget hook included, writes the
 // heartbeat, so a long issue with no sprint command for an hour still holds.
@@ -22,7 +22,7 @@ import { platform } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-/** A keep-going sprint wakes at most every 3600 s (ScheduleWakeup's cap); a little more for slack. */
+/** A /loop sprint wakes at most every 3600 s (ScheduleWakeup's cap); a little more for slack. */
 export const LIVE_MINUTES = 75;
 
 /** Whether a sprint still wants the machine awake: its state there, not ended, and it or the heartbeat written recently. */
