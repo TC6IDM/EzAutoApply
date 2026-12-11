@@ -56,7 +56,7 @@ if (!board) {
     `mutation { copyProjectV2(input: { projectId: ${q(template.id)}, ownerId: ${q(ownerId)}, title: ${q(BOARD.title)}, includeDraftIssues: false }) { projectV2 { number } } }`);
   if (dry) {
     console.log(`[dry] then retune the copy (as a copy of #${template.number} it would need):`);
-    for (const step of planBoard(BOARD, { ...template, title: BOARD.title })) console.log(`[dry]   ${describe(step)}`);
+    for (const step of planBoard(BOARD, { ...template, title: BOARD.title }, { fresh: true })) console.log(`[dry]   ${describe(step)}`);
     board = null;
   } else {
     board = loadBoard(made.copyProjectV2.projectV2.number);
