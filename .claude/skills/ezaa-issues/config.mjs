@@ -140,6 +140,11 @@ export function boardFields(labels) {
 export const NAME = 'EzAutoApply';                               // PR titles, the status line
 export const PREFIX = 'ezaa';                                    // skill names: ezaa-issues, ezaa-sprint
 export const PUBLIC_BOARD = true;                                // public repo: nothing private in an issue, comment or PR
+// What the pinned Inbox says here; the rest of its text is the same in every repo (inbox-rules.mjs).
+export const INBOX = {
+  example: 'it skipped the graduation date on a Workday form',
+  keepOut: 'no passwords, contact details, real application answers or recruiter names',
+};
 export const NEEDS_LIVE_TEXT = 'not yet checked on a live job site';
 export const GUARD_ASK_ALWAYS = false;                             // main and upstream ask; the owner's yes in chat plus allow rules cover the rest (CLAUDE.md, "Issues and sprints")
 export const GUARD_DENY = [];
