@@ -1,6 +1,6 @@
 {
-  "version": "0.22.0",
-  "commit": "e992cbe",
+  "version": "0.23.0",
+  "commit": "a67d053",
   "prefix": "ezaa",
   "design": false,
   "syncedAt": "2026-12-11",
@@ -9,11 +9,11 @@
     ".claude/skills/ezaa-issues/board-cache.mjs": "eb829bd81ea2400d",
     ".claude/skills/ezaa-issues/board-plan.mjs": "c7b81cd956339bd7",
     ".claude/skills/ezaa-issues/board-sync.mjs": "352095a8317a2872",
-    ".claude/skills/ezaa-issues/bootstrap.mjs": "fb6a683c14a45cc7",
+    ".claude/skills/ezaa-issues/bootstrap.mjs": "7027ad93bde96f58",
     ".claude/skills/ezaa-issues/create-issues.mjs": "0a3e31797686c1ef",
     ".claude/skills/ezaa-issues/gh.mjs": "ecb901b40731c52b",
-    ".claude/skills/ezaa-issues/inbox-rules.mjs": "7224aa39bc0ed416",
-    ".claude/skills/ezaa-issues/inbox.mjs": "e1060287dd43e3cf",
+    ".claude/skills/ezaa-issues/inbox-rules.mjs": "37ec5185da25acf4",
+    ".claude/skills/ezaa-issues/inbox.mjs": "278a258f826489d1",
     ".claude/skills/ezaa-issues/ready-rules.mjs": "4f2329fd36b0dd2c",
     ".claude/skills/ezaa-issues/sync-board.mjs": "6b792d88134972f3",
     ".claude/skills/ezaa-issues/watch-video.mjs": "64e01f6bf06a347d",
@@ -30,14 +30,14 @@
     ".claude/tests/board.test.mjs": "9ba4555733cad0d4",
     ".claude/tests/gh.test.mjs": "2d10f6469fd2f1be",
     ".claude/tests/guard.test.mjs": "c74a78961191a9c5",
-    ".claude/tests/inbox.test.mjs": "93913e79bd95941f",
+    ".claude/tests/inbox.test.mjs": "d349031ee1749d03",
     ".claude/tests/permission.test.mjs": "dbd0ddfdd1985532",
     ".claude/tests/sprint.test.mjs": "1ce45f9afb2b2fdf",
     ".claude/skills/ezaa-sprint/repo.mjs": "47ac34a692ca3420",
     ".claude/hooks/repo.mjs": "5c47592db3c79247",
-    ".claude/skills/ezaa-issues/SKILL.md": "837c6737ab17cae9",
-    ".claude/skills/ezaa-sprint/SKILL.md": "287ad01c549ad958",
+    ".claude/skills/ezaa-issues/SKILL.md": "9fc8ac60bd3f1b48",
+    ".claude/skills/ezaa-sprint/SKILL.md": "17f4a3b137a65e93",
     ".claude/skills/ezaa-workflow-sync/SKILL.md": "a9fe94b2d62eb944",
-    ".claude/skills/ezaa-untangle/SKILL.md": "2a51adcd030454e5"
+    ".claude/skills/ezaa-untangle/SKILL.md": "2c8cd5fdc4757d75"
   }
 }
