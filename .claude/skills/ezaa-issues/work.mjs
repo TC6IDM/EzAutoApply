@@ -51,7 +51,7 @@ import { readBoard, saveBoard, forgetBoard } from './board-cache.mjs';
 import * as config from './config.mjs';
 
 import { REPO, REPO_NAME, OWNER, PROJECT } from './config.mjs';
-import { READY, AWAITING, readyMoves, isDecided, answeredLabels, parentReviewMoves, isReady, columnFor } from './ready-rules.mjs';
+import { READY, AWAITING, readyMoves, isDecided, answeredLabels, parentReviewMoves, isReady, awaitsDecision, columnFor } from './ready-rules.mjs';
 const pause = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const args = process.argv.slice(2);
 const [action, numberArg] = args;
@@ -341,6 +341,9 @@ if (action === 'start') {
   const from = args.includes('--release') && status === 'In Progress' ? null : status;
   if (status === READY) console.log(`#${number}: on ${READY} already`);
   else if (isReady(item, from)) setStatus(READY);
+  // A card whose next step is a person's choice goes to Awaiting decision now, as the whole-board
+  // pass would put it, instead of staying on Todo until then (a board without that option: Todo).
+  else if (status !== AWAITING && awaitsDecision(item, from)) { if (!setStatus(AWAITING) && from !== status) setStatus('Todo'); }
   else if (from !== status) setStatus('Todo');
   else console.log(`#${number} stays on ${status ?? 'no column'}: not something a sprint can take now (a parent, the Inbox, a status: label, a blocker, or a column a person moved it to)`);
 } else {
