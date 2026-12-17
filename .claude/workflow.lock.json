@@ -3,6 +3,7 @@
   "commit": "374999b",
   "prefix": "ezaa",
   "design": false,
+  "research": true,
   "syncedAt": "2026-12-17",
   "files": {
     ".claude/skills/ezaa-issues/blocked-sheet.mjs": "1940d07d829a394a",
@@ -38,6 +39,8 @@
     ".claude/skills/ezaa-issues/SKILL.md": "b5f765d56ac9197d",
     ".claude/skills/ezaa-sprint/SKILL.md": "d6cea26fc715b357",
     ".claude/skills/ezaa-workflow-sync/SKILL.md": "a9fe94b2d62eb944",
-    ".claude/skills/ezaa-untangle/SKILL.md": "085383e78458045d"
+    ".claude/skills/ezaa-untangle/SKILL.md": "085383e78458045d",
+    ".claude/skills/ezaa-research/research.mjs": "b397bee7be5bf3e3",
+    ".claude/skills/ezaa-research/SKILL.md": "b8204be084a753dc"
   }
 }
