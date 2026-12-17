@@ -148,3 +148,4 @@ export const INBOX = {
 export const NEEDS_LIVE_TEXT = 'not yet checked on a live job site';
 export const GUARD_ASK_ALWAYS = false;                             // main and upstream ask; the owner's yes in chat plus allow rules cover the rest (CLAUDE.md, "Issues and sprints")
 export const GUARD_DENY = [];
+export const RESEARCH_SKILL = true;                             // true: every sync brings the overnight research skill (paced by the 5-hour limit, files findings as issues awaiting a decision)
