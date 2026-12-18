@@ -1,0 +1,2 @@
+# These run under sh on every machine: Unix line endings, even in a Windows checkout.
+*.sh text eol=lf
