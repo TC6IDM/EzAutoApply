@@ -2,29 +2,39 @@
 // research.mjs — helper for the overnight research skill: pacing, labels, duplicates, filing, index.
 // No dependencies beyond node and gh. Everything it writes goes under the research folder (default .research/).
 //
+//   node research.mjs setup                make the research folder; hide it from git through .git/info/exclude, or show it when TRACK
 //   node research.mjs pace                 the budget verdict and what to do next (GO / SMALL / WRAP / STOP / UNKNOWN)
 //   node research.mjs wait [--under 60]    block until the verdict is GO again (and the 5-hour figure under the line), in chunks of at most 55 minutes
+//   node research.mjs wait --once          ONE chunk of at most 55 minutes, then exit: 0 at GO, 10 still waiting (run it in the
+//                                          background, so its exit wakes the chat; start the next one until GO)
 //   node research.mjs refresh              cache every issue title (number, state, title, labels) for duplicate checks
 //   node research.mjs dup <words...>       likely duplicates: the cache, then GitHub's own title search
 //   node research.mjs labels               create the run's labels that are missing (never edits an existing one)
 //   node research.mjs file <findings.json> [--dry]   file every finding not yet filed; ledger + STATE after each
 //   node research.mjs index                counts by category and severity, and the filed list grouped for the index issue
+//   node research.mjs coverage <dir...> [--top N] [--since H]   tracked files no agent opened, least-read first
+//
+// Paths resolve from the repo this file is installed in (<repo>/.claude/skills/<prefix>-research/), never from the
+// shell's working directory, so the helper works from any folder.
 //
 // Config (optional): research.config.mjs beside this file may export DIR, BUDGET (path to a sprint.mjs whose
-// `budget` prints the verdict), LABELS ([name, color, description] rows), EXTRA_LABELS (added to every issue).
+// `budget` prints the verdict), LABELS ([name, color, description] rows), EXTRA_LABELS (added to every issue), PLACE (a command
+// run after a filed batch), TRACK (true: the research folder is kept in git, so setup never excludes it).
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync, appendFileSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, dirname } from 'node:path';
+import { join, dirname, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 let cfg = {};
 if (existsSync(join(HERE, 'research.config.mjs'))) cfg = await import('./research.config.mjs');
-const DIR = cfg.DIR || '.research';
+// The repo root: three folders up from an installed copy, else the working directory (the library's own tests).
+export const ROOT = HERE.split(sep).slice(-3, -1).join('/') === '.claude/skills' ? resolve(HERE, '..', '..', '..') : process.cwd();
+const DIR = resolve(ROOT, cfg.DIR || '.research');
 const findBudget = () => {
-  if (cfg.BUDGET) return cfg.BUDGET;
-  const skills = '.claude/skills';
+  if (cfg.BUDGET) return resolve(ROOT, cfg.BUDGET);
+  const skills = join(ROOT, '.claude', 'skills');
   if (!existsSync(skills)) return null;
   const d = readdirSync(skills).find(n => n.endsWith('-sprint') && existsSync(join(skills, n, 'sprint.mjs')));
   return d ? join(skills, d, 'sprint.mjs') : null;
@@ -50,7 +60,11 @@ const LABELS = cfg.LABELS || [
 ];
 const EXTRA = cfg.EXTRA_LABELS || ['awaiting-maintainer-decision'];
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const gh = (args, input) => execFileSync('gh', args, { encoding: 'utf8', input, stdio: ['pipe', 'pipe', 'pipe'] });
+const gh = (args, input) => execFileSync('gh', args, { encoding: 'utf8', input, cwd: ROOT, stdio: ['pipe', 'pipe', 'pipe'] });
+// A flag's value, only when the flag is there: `rest[rest.indexOf(x) + 1]` read rest[0] when it was not.
+export const flag = (args, name, fallback) => { const i = args.indexOf(name); return i >= 0 && args[i + 1] != null ? args[i + 1] : fallback; };
+// The project folder Claude keeps transcripts in, named after the repo root.
+const projectDir = () => join(homedir(), '.claude', 'projects', ROOT.replace(/[^A-Za-z0-9]/g, '-'));
 const out = s => process.stdout.write(s + '\n');
 
 // ---- pacing: the same verdicts and lines as the sprint skill ----
@@ -68,7 +82,7 @@ function pace() {
   const b = findBudget();
   if (!b) return { verdict: 'UNKNOWN', line: 'no <prefix>-sprint/sprint.mjs found: pace by hand', resumeInSeconds: null };
   let t = '';
-  try { t = execFileSync('node', [b, 'budget'], { encoding: 'utf8' }); } catch (e) { t = String(e.stdout || ''); }
+  try { t = execFileSync('node', [b, 'budget'], { encoding: 'utf8', cwd: ROOT }); } catch (e) { t = String(e.stdout || ''); }
   return parseBudget(t);
 }
 const ADVICE = {
@@ -92,35 +106,52 @@ const saveLedger = rows => {
 async function main() {
 mkdirSync(DIR, { recursive: true });
 const [cmd, ...rest] = process.argv.slice(2);
-if (cmd === 'pace') {
+if (cmd === 'setup') {
+  // TRACK decides whether the run's folder is part of the repo. Excluded through .git/info/exclude, never .gitignore,
+  // so hiding it changes no tracked file.
+  const ex = join(ROOT, '.git', 'info', 'exclude');
+  const name = DIR.slice(ROOT.length + 1).replace(/\\/g, '/') + '/';
+  const lines = existsSync(ex) ? readFileSync(ex, 'utf8').split('\n') : [];
+  const has = lines.some(l => l.trim() === name);
+  if (cfg.TRACK) {
+    if (has) writeFileSync(ex, lines.filter(l => l.trim() !== name).join('\n'));
+    out(`${name} is tracked (TRACK): save screenshots as WebP; offer one commit of it at the wrap-up`);
+  } else {
+    if (!has && existsSync(dirname(ex))) appendFileSync(ex, (lines.length && lines.at(-1) !== '' ? '\n' : '') + name + '\n');
+    out(`${name} is kept out of git through .git/info/exclude`);
+  }
+} else if (cmd === 'pace') {
   const p = pace();
   out(p.line); out(`VERDICT: ${p.verdict}`); out(`DO: ${ADVICE[p.verdict]}`);
   if (!['GO', 'SMALL'].includes(p.verdict) && p.resumeInSeconds != null) {
     const d = Math.max(60, Math.min(3300, p.resumeInSeconds));
-    out(`PAUSE: the ${p.binding} limit resets in ${Math.round(p.resumeInSeconds / 60)} min. Under /loop: ScheduleWakeup delaySeconds=${d} with the same prompt. Otherwise: node research.mjs wait (awaited with a 2-hour timeout).`);
+    out(`PAUSE: the ${p.binding} limit resets in ${Math.round(p.resumeInSeconds / 60)} min. Wake the chat every 55 minutes at most, never one long wait: under /loop, ScheduleWakeup delaySeconds=${d} with the same prompt; otherwise run \`node research.mjs wait --once\` in the background (its exit wakes the chat). Each wake: pace; not GO, start the next.`);
   }
 } else if (cmd === 'wait') {
   // The reading can stay stale after a reset (nothing refreshes the status line while the session waits),
   // so the clock decides too: once the first reading's reset time has passed, the window is new.
+  // The clock follows the LATEST readable reading (a first reading that came out early once ended a wait two hours
+  // before the reset), and an UNKNOWN reading never moves it or ends the wait on its own.
+  const under = +flag(rest, '--under', 101), once = rest.includes('--once');
   let resetAt = null;
-  for (let i = 0; i < 12; i++) {
+  const ready = p => p.verdict === 'GO' && (!p.five || p.five.pct < under);
+  for (let i = 0; i < (once ? 1 : 12); i++) {
     const p = pace();
-    const under = +(rest[rest.indexOf('--under') + 1] || 101);
-    if (p.verdict === 'GO' && (!p.five || p.five.pct < under)) { out(`GO again: ${p.line}`); process.exit(0); }
-    if (resetAt === null && p.resumeInSeconds != null) resetAt = Date.now() + p.resumeInSeconds * 1000;
-    if (resetAt !== null && Date.now() >= resetAt) { out(`the reset time has passed (reading still says: ${p.line}); carry on and pace again after the first step`); process.exit(0); }
+    if (ready(p)) { out(`GO again: ${p.line}`); process.exit(0); }
+    if (p.verdict !== 'UNKNOWN' && p.resumeInSeconds != null) resetAt = Date.now() + p.resumeInSeconds * 1000;
+    if (p.verdict !== 'UNKNOWN' && resetAt !== null && Date.now() >= resetAt) { out(`the reset time has passed (reading still says: ${p.line}); carry on and pace again after the first step`); process.exit(0); }
     const left = resetAt !== null ? Math.ceil((resetAt - Date.now()) / 1000) : 1800;
     const s = Math.max(60, Math.min(3300, left));
     out(`${new Date().toISOString()} ${p.verdict}: waiting ${Math.round(s / 60)} min (${p.line})`);
     await sleep(s * 1000);
   }
+  if (once) { const p = pace(); if (ready(p)) { out(`GO again: ${p.line}`); process.exit(0); } out(`still waiting: ${p.line} (start the next wait --once)`); process.exit(10); }
   out('still not GO after 12 waits'); process.exit(1);
 } else if (cmd === 'harvest') {
   // An agent cut off by the usage limit (or a crash) writes nothing, but its transcript keeps every
   // tool call (not its reasoning): list the agents, then follow the leads a cut-off one was chasing.
-  const slug = process.cwd().replace(/[^A-Za-z0-9]/g, '-');
-  const base = join(homedir(), '.claude', 'projects', slug);
-  const hours = +(rest[rest.indexOf('--since') + 1] || 48);
+  const base = projectDir();
+  const hours = +flag(rest, '--since', 48);
   const want = rest.find(a => /^a[0-9a-f]{6,}$/.test(a));
   const since = Date.now() - hours * 3600e3;
   const found = [];
@@ -188,22 +219,28 @@ if (cmd === 'pace') {
     if ((shared.length >= 4 && score >= 0.4) || ((sameLines || sameRoute) && shared.length >= 2)) pairs.push({ score: score + (sameLines ? 0.3 : 0) + (sameRoute ? 0.3 : 0), a: rows[i], b: rows[j], shared: [...(sameRoute ? ['[same route]'] : []), ...(sameLines ? ['[same lines]'] : []), ...shared] });
   }
   pairs.sort((x, y) => y.score - x.score);
-  for (const p of pairs.slice(0, +(rest[rest.indexOf('--top') + 1] || 20))) out(`${p.score.toFixed(2)}  ${p.a.id} (${status(p.a.id)}) ~ ${p.b.id} (${status(p.b.id)})\n      ${p.a.title.slice(0, 100)}\n      ${p.b.title.slice(0, 100)}\n      shared: ${p.shared.slice(0, 8).join(' ')}`);
+  for (const p of pairs.slice(0, +flag(rest, '--top', 20))) out(`${p.score.toFixed(2)}  ${p.a.id} (${status(p.a.id)}) ~ ${p.b.id} (${status(p.b.id)})\n      ${p.a.title.slice(0, 100)}\n      ${p.b.title.slice(0, 100)}\n      shared: ${p.shared.slice(0, 8).join(' ')}`);
   out(`${pairs.length} possible overlaps among ${rows.length} findings. Before filing, fold a new one into the other; once both are filed, say so in the index (never edit the issues).`);
 } else if (cmd === 'coverage') {
   // Which tracked files under the given folders no agent opened (Read, or sed/cat/head/tail/awk on the path):
   // the next audit's scope. Counts every subagent of this project in the last --since hours (default 72).
-  const dirs = rest.filter(a => !a.startsWith('--') && !/^\d+$/.test(a));
-  const hours = +(rest[rest.indexOf('--since') + 1] || 72), since = Date.now() - hours * 3600e3;
-  const files = execFileSync('git', ['ls-files', ...(dirs.length ? dirs : ['.'])], { encoding: 'utf8' }).split('\n').filter(f => f && !/\.(png|jpg|jpeg|webp|gif|ico|svg|json|lock|md|ttf|otf|woff2?)$/i.test(f) && !/(^|\/)(locales|fonts|assets)\//.test(f));
+  const valued = new Set(['--top', '--since'].map(n => rest.indexOf(n) + 1).filter(i => i > 0));
+  const dirs = rest.filter((a, i) => !a.startsWith('--') && !valued.has(i));
+  const hours = +flag(rest, '--since', 72), since = Date.now() - hours * 3600e3;
+  const files = execFileSync('git', ['ls-files', ...(dirs.length ? dirs : ['.'])], { encoding: 'utf8', cwd: ROOT }).split('\n').filter(f => f && !/\.(png|jpg|jpeg|webp|gif|ico|svg|json|lock|md|ttf|otf|woff2?)$/i.test(f) && !/(^|\/)(locales|fonts|assets)\//.test(f));
   const opened = new Map(files.map(f => [f, 0]));
-  const base = join(homedir(), '.claude', 'projects', process.cwd().replace(/[^A-Za-z0-9]/g, '-'));
+  // Every transcript counts: the subagents' AND the main thread's own (a file the run read itself was opened too).
+  const base = projectDir();
+  const transcripts = [];
   for (const s of existsSync(base) ? readdirSync(base) : []) {
-    const sub = join(base, s, 'subagents');
-    if (!existsSync(sub)) continue;
-    for (const f of readdirSync(sub).filter(f => f.endsWith('.jsonl'))) {
-      if (statSync(join(sub, f)).mtimeMs < since) continue;
-      for (const l of readFileSync(join(sub, f), 'utf8').split('\n')) {
+    const p = join(base, s);
+    if (s.endsWith('.jsonl')) transcripts.push(p);
+    else if (existsSync(join(p, 'subagents'))) for (const f of readdirSync(join(p, 'subagents')).filter(f => f.endsWith('.jsonl'))) transcripts.push(join(p, 'subagents', f));
+  }
+  {
+    for (const t of transcripts) {
+      if (statSync(t).mtimeMs < since) continue;
+      for (const l of readFileSync(t, 'utf8').split('\n')) {
         let o; try { o = JSON.parse(l); } catch { continue; }
         const c = o.message?.content;
         if (o.type !== 'assistant' || !Array.isArray(c)) continue;
@@ -217,10 +254,10 @@ if (cmd === 'pace') {
       }
     }
   }
-  const lines = f => { try { return readFileSync(f, 'utf8').split('\n').length; } catch { return 0; } };
+  const lines = f => { try { return readFileSync(join(ROOT, f), 'utf8').split('\n').length; } catch { return 0; } };
   const rows = [...opened].map(([f, n]) => ({ f, n, l: lines(f) })).sort((a, b) => a.n - b.n || b.l - a.l);
   const never = rows.filter(r => r.n === 0);
-  for (const r of rows.slice(0, +(rest[rest.indexOf('--top') + 1] || 30))) out(`${String(r.n).padStart(4)} opened  ${String(r.l).padStart(6)} lines  ${r.f}`);
+  for (const r of rows.slice(0, +flag(rest, '--top', 30))) out(`${String(r.n).padStart(4)} opened  ${String(r.l).padStart(6)} lines  ${r.f}`);
   out(`${never.length} of ${rows.length} files never opened (${never.reduce((a, r) => a + r.l, 0)} lines).`);
 } else if (cmd === 'refresh') {
   const all = JSON.parse(gh(['issue', 'list', '--state', 'all', '--limit', '5000', '--json', 'number,title,state,labels']));
@@ -245,7 +282,7 @@ if (cmd === 'pace') {
   out('labels ready');
 } else if (cmd === 'file') {
   const src = rest.find(a => !a.startsWith('--')), dry = rest.includes('--dry');
-  const items = JSON.parse(readFileSync(src, 'utf8'));
+  const items = JSON.parse(readFileSync(resolve(src), 'utf8'));
   const rows = ledger();
   // A label the repo does not have makes gh refuse the whole issue: drop unknown ones and say so.
   let known = null;
@@ -260,7 +297,7 @@ if (cmd === 'pace') {
     const labels = known ? wanted.filter(l => known.has(l)) : wanted;
     if (labels.length < wanted.length) out(`${it.id}: no such label ${wanted.filter(l => !labels.includes(l)).join(', ')} (left off; run labels, or fix the finding)`);
     if (dry) { out(`[dry] ${it.id} ${it.title} [${labels.join(', ')}]`); continue; }
-    if (made && made % 10 === 0) { const p = pace(); if (['WRAP', 'STOP'].includes(p.verdict)) { saveLedger(rows); out(`PAUSED at ${it.id}: ${p.line}`); process.exit(3); } }
+    if (made && made % 10 === 0) { const p = pace(); if (p.verdict === 'STOP') { saveLedger(rows); out(`PAUSED at ${it.id}: ${p.line}`); process.exit(3); } }
     const bodyFile = join(DIR, 'tmp-body.md'); writeFileSync(bodyFile, it.body);
     for (let attempt = 0; ; attempt++) {
       try {
@@ -281,7 +318,7 @@ if (cmd === 'pace') {
   saveLedger(rows); out(`filed ${made}`);
   // PLACE (config): one command run after a batch is filed, so the new cards land in the board columns
   // they belong in now (a decision column, say) instead of waiting for the next board tidy.
-  if (cfg.PLACE && made && !dry) { try { const r = execFileSync(cfg.PLACE[0], cfg.PLACE.slice(1), { encoding: 'utf8', stdio: 'pipe' }); out(r.trim().split('\n').pop()); } catch (e) { out(`could not place the new cards: ${String(e.stderr || e.message).split('\n')[0]}`); } }
+  if (cfg.PLACE && made && !dry) { try { const r = execFileSync(cfg.PLACE[0], cfg.PLACE.slice(1), { encoding: 'utf8', stdio: 'pipe', cwd: ROOT }); out(r.trim().split('\n').pop()); } catch (e) { out(`could not place the new cards: ${String(e.stderr || e.message).split('\n')[0]}`); } }
 } else if (cmd === 'index') {
   const rows = ledger(), filed = rows.filter(r => /^filed/.test(r.status));
   const by = k => Object.entries(filed.reduce((a, r) => (a[r[k]] = (a[r[k]] || 0) + 1, a), {})).map(([a, b]) => `${a}: ${b}`).join(' · ');
@@ -292,7 +329,7 @@ if (cmd === 'pace') {
   const md = Object.entries(groups).map(([c, rs]) => `### ${c}\n` + rs.sort((a, b) => (sevRank[a.severity] ?? 3) - (sevRank[b.severity] ?? 3)).map(r => `- [ ] ${r.status.replace('filed ', '')} (${r.severity}) ${r.title}`).join('\n')).join('\n\n');
   writeFileSync(join(DIR, 'index-body.md'), md + '\n'); out('wrote ' + join(DIR, 'index-body.md'));
 } else {
-  out('usage: node research.mjs pace | wait | refresh | dup <words> | labels | file <findings.json> [--dry] | index');
+  out('usage: node research.mjs setup | pace | wait [--once] [--under N] | refresh | dup <words> | labels | file <findings.json> [--dry] | index | overlaps [--top N] | harvest [id] [--since H] | coverage <dir...> [--top N] [--since H]');
 }
 }
 
