@@ -103,7 +103,7 @@ export function decide(cmd, { branch = '', state = null, now = Date.now(), place
   // claude-workflow's sync-all.mjs commits and pushes the library, then a branch, commit, push and PR per repo:
   // one question covers all of it (the owner, 2026-11-23: "we only need to ask permission once"). --dry changes nothing.
   if (/\bsync-all\.mjs\b/.test(cmd) && !/(^|\s)--dry\b/.test(cmd)) {
-    return { decision: 'ask', reason: 'claude-workflow sync-all: one yes covers it all (the library\'s commit and push to its main, then a branch, commit, push and PR per repo; never a repo\'s main, never a merge).' };
+    return { decision: 'ask', reason: 'claude-workflow sync-all: one yes covers it all (the library\'s commit and push to its main, then a branch, commit, push and PR per repo, each PR merged and each local checkout pulled; never a direct push to a repo\'s main, never a commit on a person\'s branch; a merge to main may deploy).' };
   }
   const where = places?.length ? places : [{ toplevel: home, branch }];
   if (isPush(cmd) && !hasRefspec(cmd) && where.some(p => p.branch === 'main')) {
