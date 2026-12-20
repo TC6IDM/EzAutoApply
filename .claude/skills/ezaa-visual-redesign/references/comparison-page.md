@@ -6,6 +6,9 @@ Read before step 3 of the loop. Both projects used the same shape: Ride The Bus 
 board plus per-world CSS and renderers per screen. Use whichever fits the product (a game
 with a moment to play, or an app with many screens), with these parts.
 
+This page is for exploring an area. The choice itself is always made on the **pick page**
+(`pick-page.md`): tap an option, copy the answers, paste them in the chat.
+
 ## 1. The archive
 
 `design-archive/` (tracked in git). A new redesign gets a new dated folder
