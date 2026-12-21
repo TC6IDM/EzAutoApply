@@ -66,7 +66,8 @@ test('a call is named by its command words only, never its values', () => {
   assert.equal(ghName(['project', 'field-list', '2', '--owner', 'o']), 'gh project field-list');
 });
 
-// A stand-in gh: node running a script that stalls on its first `stalls` runs,
+// A stand-in gh: node running a script that stalls on its first `stalls` runs (limits of 3 s, not less: node
+// alone can take over a second to start on a loaded Windows machine, and a try killed before it counts fails the test),
 // then answers. It counts its runs in a file, so the test sees every try.
 function standIn(stalls) {
   const dir = mkdtempSync(join(tmpdir(), 'gh-test-'));
@@ -83,7 +84,7 @@ test('a stalled read gives up at its limit and is tried again', () => {
   const s = standIn(1);
   try {
     const began = Date.now();
-    assert.equal(ghWith(s.program, ['issue', 'view', '5'], { timeoutMs: 700, logTo: null }), 'answered 2');
+    assert.equal(ghWith(s.program, ['issue', 'view', '5'], { timeoutMs: 3000, logTo: null }), 'answered 2');
     assert.equal(s.runs(), 2);
     assert.ok(Date.now() - began < 15000, 'nowhere near the minute a stall without a limit would take');
   } finally { s.done(); }
@@ -92,8 +93,8 @@ test('a stalled read gives up at its limit and is tried again', () => {
 test('a stalled write gives up once and says it may have landed', () => {
   const s = standIn(5);
   try {
-    assert.throws(() => ghWith(s.program, ['issue', 'comment', '5', '--body', 'x'], { timeoutMs: 700, logTo: null }), e => {
-      assert.match(e.message, /gh issue comment: no answer in 1 s; it may have landed/);
+    assert.throws(() => ghWith(s.program, ['issue', 'comment', '5', '--body', 'x'], { timeoutMs: 3000, logTo: null }), e => {
+      assert.match(e.message, /gh issue comment: no answer in 3 s; it may have landed/);
       assert.equal(e.stalled, true);
       return true;
     });
@@ -104,7 +105,7 @@ test('a stalled write gives up once and says it may have landed', () => {
 test('a read that keeps stalling stops after three tries', () => {
   const s = standIn(5);
   try {
-    assert.throws(() => ghWith(s.program, ['pr', 'list'], { timeoutMs: 500, logTo: null }), /gh pr list: no answer in 1 s \(tried 3 times\)/);
+    assert.throws(() => ghWith(s.program, ['pr', 'list'], { timeoutMs: 3000, logTo: null }), /gh pr list: no answer in 3 s \(tried 3 times\)/);
     assert.equal(s.runs(), 3);
   } finally { s.done(); }
 });

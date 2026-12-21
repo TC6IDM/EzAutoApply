@@ -21,7 +21,8 @@
 //     open parent whose sub-issues are all closed (a merge closes sub-issues, never their
 //     parent). Run it after opening a PR and after a merge.
 //     Also assigns sub-issues from their parent (assign-down, below).
-//     Then the Ready column (ready, below).
+//     Then the Ready column (ready, below), and the board's "Blocked on" field (blocked-sheet.mjs:
+//     only the cards whose value changed; BLOCKED.field = false in config.mjs switches it off).
 //   node .claude/skills/<prefix>-issues/work.mjs ready
 //     Moves every card a keep-going sprint can work on (open, not a parent or the Inbox, no
 //     status: label, no open blocked-by link, whoever's it is) to Ready, every card whose next
@@ -197,6 +198,9 @@ if (action === 'tidy') {
   if (closedParents) console.log(`${closedParents} parent(s) closed; run tidy again to move their cards to Done`);
   archiveFinishedFamilies();
   try { readyPass(); } catch (e) { console.log(`(the Ready column was not updated: ${String(e.message).split('\n')[0]})`); }
+  // The board's "Blocked on" field, only the cards whose value changed (claude-workflow#27).
+  try { const b = await import('./blocked-sheet.mjs'); console.log(b.syncField(b.readRows(), { dry })); }
+  catch (e) { console.log(`(the Blocked on field was not updated: ${String(e.message).split('\n')[0]})`); }
   process.exit(0);
 }
 
