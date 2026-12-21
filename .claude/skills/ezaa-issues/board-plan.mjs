@@ -58,6 +58,7 @@ export function describe(step) {
     case 'columns': return `view "${step.name}" columns: ${step.from.join(', ')} → ${step.to.join(', ')}`;
     case 'createField': return `add the field "${step.name}" (${step.dataType.toLowerCase()}${step.options?.length ? `: ${step.options.map(o => o.name).join('|')}` : ''})`;
     case 'extraView': return `view "${step.name}" is not on the template (kept; --prune deletes it)`;
+    case 'notHere': return `view "${step.name}" left out: its filter is about ${step.labels.map(l => `"${l}"`).join(', ')}, a label this repo does not have`;
     default: return JSON.stringify(step);
   }
 }
@@ -79,6 +80,45 @@ export function mapFilter(filter, milestones = []) {
   });
 }
 
+/** The labels a view's filter names (label:a,b and -label:"c d"). */
+export function filterLabels(filter) {
+  const out = [];
+  const value = '(?:"[^"]*"|[^\\s",]+)';
+  for (const m of String(filter || '').matchAll(new RegExp(`(?:^|\\s)-?label:(${value}(?:,${value})*)`, 'g'))) {
+    out.push(...m[1].match(new RegExp(value, 'g')).map(x => x.replace(/^"|"$/g, '').trim()).filter(Boolean));
+  }
+  return out;
+}
+
+/**
+ * A filter with the values of this board's single-select fields that it does not have taken out
+ * (the template's "who:you,together,lawyer" is "who:you,together" on a board with no lawyer); a term left
+ * with no value goes. `fields` are this board's fields; Status is left alone.
+ */
+export function trimFilter(filter, fields = []) {
+  const select = new Map(fields.filter(f => f.options && f.name !== 'Status').map(f => [f.name.toLowerCase().replace(/\s+/g, '-'), f.options.map(o => o.name.toLowerCase())]));
+  return (String(filter || '').match(/(?:[^\s"]+|"[^"]*")+/g) || []).map(term => {
+    const m = term.match(/^(-?)([\w-]+):(.+)$/);
+    if (!m || !select.has(m[2].toLowerCase())) return term;
+    const have = select.get(m[2].toLowerCase());
+    const values = m[3].split(',').filter(v => have.includes(v.replace(/^"|"$/g, '').toLowerCase()));
+    return values.length ? `${m[1]}${m[2]}:${values.join(',')}` : null;
+  }).filter(Boolean).join(' ');
+}
+
+/**
+ * A view of this repo's own, as config.mjs BOARD.views writes it, in the template's terms:
+ * { name, layout: 'TABLE' | 'BOARD' | 'ROADMAP', filter, fields: [names], columns: 'Field' (a board's columns),
+ *   group: 'Field' (a table's groups), sort: [['Field', 'ASC' | 'DESC']] }.
+ */
+export function ownView(v) {
+  if (!v?.name) throw new Error('BOARD.views: every view needs a name');
+  const layout = String(v.layout || 'TABLE').toUpperCase().replace(/_LAYOUT$/, '') + '_LAYOUT';
+  return { name: v.name, layout, filter: v.filter || '', fields: v.fields || ['Title', 'Assignees', 'Status', 'Priority', 'Size', 'Who', 'Platform'],
+    groupBy: v.group ? [v.group] : [], verticalGroupBy: v.columns ? [v.columns] : layout === 'BOARD_LAYOUT' ? ['Status'] : [],
+    sortBy: (v.sort || []).map(([field, direction = 'ASC']) => ({ field, direction: direction.toUpperCase() })) };
+}
+
 const arrangement = v => [v.groupBy || [], v.verticalGroupBy || [], (v.sortBy || []).map(s => `${s.field} ${s.direction}`)].map(a => a.join(', ')).join(' / ');
 function arrangementText(v) {
   const parts = [];
@@ -96,7 +136,7 @@ function arrangementText(v) {
  * milestones: this repo's MILESTONE_ORDER. filters: { view: filter } this repo pins on purpose.
  * skip: template views this repo does not want. prune: delete views the template does not have.
  */
-export function planMirror(template, board, { milestones = [], filters = {}, skip = [], prune = false } = {}) {
+export function planMirror(template, board, { milestones = [], filters = {}, skip = [], prune = false, labels = null, own = [] } = {}) {
   const steps = [];
   const has = name => board.fields.some(f => f.name === name);
   const coming = new Set();
@@ -114,10 +154,20 @@ export function planMirror(template, board, { milestones = [], filters = {}, ski
   }
   const usable = name => has(name) || coming.has(name);
   const names = new Set();
+  // A template view made for labels this repo does not have is not for it (PTrainr's "Pre-business").
+  const notHere = tv => (labels ? filterLabels(tv.filter).filter(l => !labels.includes(l)) : []);
+  const ownNames = new Set(own.map(v => v.name));
   for (const tv of template.views) {
-    if (skip.includes(tv.name)) continue;
+    if (skip.includes(tv.name) || ownNames.has(tv.name)) continue;
+    const missing = notHere(tv);
+    if (missing.length && !(tv.name in filters)) { steps.push({ kind: 'notHere', name: tv.name, labels: missing }); continue; }
     names.add(tv.name);
-    const filter = filters[tv.name] ?? mapFilter(tv.filter, milestones);
+  }
+  // This repo's own views (config.mjs BOARD.views) are made and kept like the template's, with their filter as written.
+  const views = [...template.views.filter(tv => names.has(tv.name)), ...own.map(v => ({ ...v, own: true }))];
+  for (const v of own) names.add(v.name);
+  for (const tv of views) {
+    const filter = filters[tv.name] ?? (tv.own ? tv.filter || '' : trimFilter(mapFilter(tv.filter, milestones), board.fields));
     const fields = (tv.fields || []).filter(usable);
     const v = board.views.find(x => x.name === tv.name);
     if (!v) steps.push({ kind: 'createView', name: tv.name, layout: tv.layout, filter, fields });

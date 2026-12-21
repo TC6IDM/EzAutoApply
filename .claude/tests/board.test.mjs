@@ -2,7 +2,7 @@
 // Run: node --test ".claude/tests/*.test.mjs"
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { planBoard, withProjectNumber, describe, planMirror, mapFilter } from '../skills/ezaa-issues/board-plan.mjs';
+import { planBoard, withProjectNumber, describe, planMirror, mapFilter, trimFilter, filterLabels, ownView } from '../skills/ezaa-issues/board-plan.mjs';
 import * as config from '../skills/ezaa-issues/config.mjs';
 
 // The plan is tested against a fixed spec, so these tests do not depend on this repo's own board.
@@ -142,3 +142,28 @@ test('planBoard rewrites options only on a fresh copy; on a board in use a missi
   assert.deepEqual(planBoard(want, board, { fresh: true }).map(s => s.kind), ['options']);
   assert.deepEqual(planBoard({ ...want, views: { Now: 'x' } }, { ...board, views: [{ id: 'v', name: 'Now', filter: 'y' }] }).filter(s => s.kind === 'filter'), [], 'views come from the template board, not config');
 });
+
+test('each board is made for its repo: views about labels it lacks are left out, Who values it lacks leave filters, its own views are made', () => {
+  const sel = (name, options) => ({ id: name, name, dataType: 'SINGLE_SELECT', options: options.map(n => ({ name: n })) });
+  const view = (name, filter, extra = {}) => ({ name, layout: 'TABLE_LAYOUT', filter, fields: ['Title'], groupBy: [], verticalGroupBy: [], sortBy: [], ...extra });
+  const template = { fields: [sel('Who', ['you', 'claude', 'together', 'lawyer'])], views: [view('Needs you', 'who:you,together,lawyer is:open'), view('Pre-business', 'is:open -label:post-business')] };
+  const board = { fields: [sel('Who', ['you', 'claude', 'together'])], views: [view('Needs you', 'who:you,together is:open')] };
+  const steps = planMirror(template, board, { labels: ['who:you', 'inbox'], own: [ownView({ name: 'Stake', layout: 'board', filter: 'label:platform:stake is:open' })] });
+  assert.deepEqual(steps.find(s => s.kind === 'notHere'), { kind: 'notHere', name: 'Pre-business', labels: ['post-business'] });
+  assert.ok(!steps.some(s => s.kind === 'filter'), 'the Who filter is already this repo\'s');
+  assert.deepEqual(steps.find(s => s.kind === 'createView'), { kind: 'createView', name: 'Stake', layout: 'BOARD_LAYOUT', filter: 'label:platform:stake is:open', fields: ['Who'] }, 'only the columns this board has');
+  assert.ok(steps.some(s => s.kind === 'hand' && s.name === 'Stake' && /columns by Status/.test(s.what)), 'its columns are a hand step');
+  assert.ok(!planMirror(template, { ...board, views: [...board.views, view('Stake', 'label:platform:stake is:open', { layout: 'BOARD_LAYOUT', verticalGroupBy: ['Status'] })] }, { labels: ['who:you'], own: [ownView({ name: 'Stake', layout: 'board', filter: 'label:platform:stake is:open', fields: ['Title'] })], prune: true }).some(s => s.kind === 'dropView' && s.name === 'Stake'), 'an own view survives --prune');
+  assert.equal(trimFilter('who:lawyer is:open platform:"Web UI"', [sel('Who', ['you']), sel('Platform', ['Web UI'])]), 'is:open platform:"Web UI"');
+  assert.deepEqual(filterLabels('-label:post-business label:"a b",c'), ['post-business', 'a b', 'c']);
+});
+
+test('this repo\'s own views (BOARD.views) are well-formed and not named like a template view it drops', () => {
+  for (const v of Array.isArray(config.BOARD.views) ? config.BOARD.views : []) {
+    const o = ownView(v);
+    assert.ok(['TABLE_LAYOUT', 'BOARD_LAYOUT', 'ROADMAP_LAYOUT'].includes(o.layout), `${v.name}: layout is TABLE, BOARD or ROADMAP`);
+    assert.ok(!(config.BOARD.dropViews || []).includes(v.name), `${v.name} is both an own view and dropped`);
+    for (const l of filterLabels(v.filter)) assert.ok(l in config.LABELS, `${v.name}: its filter names the label "${l}", which config.mjs LABELS does not have`);
+  }
+});
+
