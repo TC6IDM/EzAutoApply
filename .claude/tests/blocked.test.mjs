@@ -11,7 +11,7 @@ import * as config from '../skills/ezaa-issues/config.mjs';
 const opts = options({
   owner: 'the owner', issues: { 73: 'the store account (#73)' }, causes: [{ re: 'app store connect', is: 'the store account (#73)' }],
   labels: { 'post-launch': 'the launch' },
-});
+}, { 'who:you': [], 'who:claude': [], 'who:together': [], 'who:lawyer': [] });
 const issue = (number, labels, body = '', extra = {}) => ({ number, title: `Issue ${number}`, url: '', body, labels: { nodes: labels.map(name => ({ name })) }, blockedBy: { nodes: [] }, milestone: null, parent: null, subIssuesSummary: { total: 0, completed: 0 }, ...extra });
 const open = new Set([10, 73]);
 const row = (i, titleOf) => classify(i, open, titleOf, opts);
@@ -57,19 +57,38 @@ test('each issue goes under one "Blocked on" option, the strongest of its reason
 
 test('a repo names its own steps as options of their own, and its owner', () => {
   const mine = options({ owner: 'the maintainer', issues: { 73: 'the store account (#73)' }, labels: { 'status:needs-plan-update': 'the plan first' },
-    options: [['The store account', 'RED', 'The store account (#73).']], on: { 'the store account (#73)': 'The store account', 'the plan first': 'A plan update' } });
+    options: [['The store account', 'RED', 'The store account (#73).']], on: { 'the store account (#73)': 'The store account', 'the plan first': 'A plan update' } },
+  { 'who:you': [], 'who:claude': [], 'who:together': [], 'who:lawyer': [] });
   const names = fieldOptions(mine).map(o => o.name);
-  assert.deepEqual(names, ['Nothing: workable', 'A decision', 'Another issue', 'The store account', 'An account or company step', 'A plan update', 'A reason written on the issue', 'The maintainer', 'A real device or production', 'A lawyer']);
+  assert.deepEqual(names, ['Nothing: workable', 'A decision', 'Another issue', 'The store account', 'A plan update', 'A reason written on the issue', 'The maintainer', 'A real device or production', 'A lawyer'],
+    'every step has its own option, so no generic step column; the plan update is there because BLOCKED.on names it');
   const r = i => classify(i, open, () => '', mine);
   assert.equal(blockedOn(r(issue(40, [], '', { blockedBy: { nodes: [{ number: 73, state: 'OPEN' }] } })), mine), 'The store account');
   assert.equal(blockedOn(r(issue(41, ['status:needs-plan-update'])), mine), 'A plan update');
   assert.equal(blockedOn(r(issue(42, ['status:needs-plan-update', 'status:needs-decision'])), mine), 'A decision', 'a decision outranks a plan update');
   assert.equal(blockedOn(r(issue(43, ['who:you'])), mine), 'The maintainer');
-  assert.equal(fieldOptions(options({})).length, Object.keys(BLOCKED_ON).length, 'no repo options: the generic list');
+});
+
+test('a repo gets only the options it has a use for, in its own words', () => {
+  const plain = options({}, { 'who:you': [], 'who:claude': [] });
+  assert.deepEqual(fieldOptions(plain).map(o => o.name), ['Nothing: workable', 'A decision', 'Another issue', 'A reason written on the issue', 'The owner'],
+    'no who:together, no who:lawyer, no steps: only the core');
+  const mine = options({ labels: { 'status:needs-build': 'a build the owner runs' }, options: [['A build the owner runs', 'PURPLE', 'status:needs-build.']], on: { 'a build the owner runs': 'A build the owner runs' },
+    generic: { device: ['Ears, a phone or a Stake session', 'who:together: speakers, a phone, a Stake session.'], written: false } },
+  { 'who:you': [], 'who:claude': [], 'who:together': [] });
+  const names = fieldOptions(mine).map(o => o.name);
+  assert.deepEqual(names, ['Nothing: workable', 'A decision', 'Another issue', 'A build the owner runs', 'The owner', 'Ears, a phone or a Stake session']);
+  assert.equal(fieldOptions(mine).find(o => o.name.startsWith('Ears')).color, 'BLUE', 'a renamed option keeps its colour');
+  const r = i => classify(i, open, () => '', mine);
+  assert.equal(blockedOn(r(issue(50, ['status:needs-build', 'who:claude'])), mine), 'A build the owner runs');
+  assert.equal(blockedOn(r(issue(51, ['who:together'])), mine), 'Ears, a phone or a Stake session');
+  assert.equal(blockedOn(r(issue(52, ['who:lawyer'])), mine), 'The owner', 'no lawyer option here: the owner');
+  assert.equal(blockedOn(r(issue(53, ['status:blocked'], 'Blocked by the vendor.')), mine), 'The owner', 'a written reason with its option dropped still lands on a column');
+  assert.equal(fieldOptions(options({}, {})).length, Object.keys(BLOCKED_ON).length - 2, 'no labels known: every option but the step and the plan');
 });
 
 test('the field is made, or its options rewritten, only when they differ; only changed open cards are written', () => {
-  const want = fieldOptions(options({}));
+  const want = fieldOptions(options({}, {}));
   assert.equal(fieldPlan(want, null), 'create');
   assert.equal(fieldPlan(want, { options: want.map(o => ({ name: o.name })) }), null);
   assert.equal(fieldPlan(want, { options: [{ name: 'Nothing: workable' }] }), 'options');

@@ -22,11 +22,12 @@ import * as config from './config.mjs';
 const WHO = { 'who:claude': 'Claude', 'who:you': 'the owner', 'who:together': 'together (a real device or an account)' };
 
 /** config.mjs's BLOCKED with every part filled in. */
-export function options(blocked = config.BLOCKED) {
+export function options(blocked = config.BLOCKED, labels = config.LABELS) {
   const b = blocked || {};
   return {
     issue: b.issue || null, who: b.who || WHO, owner: b.owner || 'the owner', issues: b.issues || {}, causes: b.causes || [], labels: b.labels || {}, skip: b.skip || ['inbox', 'status:dashboard'],
-    on: b.on || {}, options: b.options || [], field: b.field !== false,
+    on: b.on || {}, options: b.options || [], field: b.field !== false, generic: b.generic || {},
+    labelNames: Object.keys(labels || {}),
   };
 }
 
@@ -93,8 +94,14 @@ export function classify(issue, openNumbers, titleOf = () => '', opts = options(
 
 // ---- the board's "Blocked on" field (claude-workflow#27) ----
 // Every open issue under one option, so a board view with its columns by this field sorts the work by what
-// each issue waits for. The options are generic; a repo names its own accounts or steps in BLOCKED.options
-// ([name, colour, description]) and maps the reasons that stand for them in BLOCKED.on ({ reason: option }).
+// each issue waits for. The field is made for each repo (the owner, 2026-12-20: "the blockers board should be
+// custom … to be relevant to what is being blocked"):
+//   - the generic options a repo has a use for: workable, a decision, another issue, a reason written on the
+//     issue and the owner always; "a real device or production" only with a who:together label, "a lawyer" only
+//     with who:lawyer, "an account or company step" only for a step with no option of its own, "a plan update"
+//     only when BLOCKED.on names it;
+//   - BLOCKED.generic renames one in the repo's words ({ device: ['A Stake session', 'description'] }) or drops it (false);
+//   - BLOCKED.options are the repo's own ([name, colour, description]), BLOCKED.on maps reasons onto them.
 // The field is wholly worked out from the issues, so its options may be rewritten whenever they differ.
 export const FIELD = 'Blocked on';
 export const BLOCKED_ON = {
@@ -108,39 +115,62 @@ export const BLOCKED_ON = {
   device: ['A real device or production', 'BLUE', 'who:together: a real phone, a Mac or production.'],
   lawyer: ['A lawyer', 'PINK', 'who:lawyer.'],
 };
+const ORDER = ['workable', 'decision', 'issue', '*', 'step', 'plan', 'written', 'owner', 'device', 'lawyer'];
 const ownerOption = opts => opts.owner.charAt(0).toUpperCase() + opts.owner.slice(1);
-
-/** The field's options for this repo, in board order: [{ name, color, description }]. */
-export function fieldOptions(opts = options()) {
-  const o = ([name, color, description]) => ({ name, color, description });
-  const g = BLOCKED_ON;
-  return [g.workable, g.decision, g.issue, ...opts.options, g.step, g.plan, g.written, [ownerOption(opts), g.owner[1], g.owner[2].replace('the owner', opts.owner)], g.device, g.lawyer].map(o);
-}
 
 /** The reasons that stand for a step outside the code: what BLOCKED.issues, .causes and .labels name. */
 const stepReasons = opts => new Set([...Object.values(opts.issues), ...opts.causes.map(c => c.is), ...Object.values(opts.labels)]);
 
+/** The generic options this repo has a use for, in its own words: { key: [name, colour, description] }. */
+export function genericOptions(opts = options()) {
+  const has = label => !opts.labelNames.length || opts.labelNames.includes(label);
+  const named = new Set(Object.values(opts.on));
+  const relevant = {
+    workable: true, decision: true, issue: true, written: true, owner: true, plan: false,
+    step: [...stepReasons(opts)].some(reason => !opts.on[reason]),
+    device: has('who:together'),
+    lawyer: has('who:lawyer'),
+  };
+  const out = {};
+  for (const [key, def] of Object.entries(BLOCKED_ON)) {
+    const base = key === 'owner' ? [ownerOption(opts), def[1], def[2].replace('the owner', opts.owner)] : def;
+    const mine = opts.generic[key];
+    if (mine === false) continue;
+    const option = Array.isArray(mine) ? [mine[0], base[1], mine[1] ?? base[2]] : base;
+    if (relevant[key] || named.has(option[0])) out[key] = option;
+  }
+  return out;
+}
+
+/** The field's options for this repo, in board order: [{ name, color, description }]. */
+export function fieldOptions(opts = options()) {
+  const g = genericOptions(opts);
+  return ORDER.flatMap(key => (key === '*' ? opts.options : g[key] ? [g[key]] : [])).map(([name, color, description]) => ({ name, color, description }));
+}
+
 /** The option a classify() row goes under; null for a parent, the Inbox or a dashboard issue. */
 export function blockedOn(row, opts = options()) {
   if (row.epic || row.inbox) return null;
-  const g = BLOCKED_ON;
+  const g = genericOptions(opts);
+  const n = key => g[key]?.[0];
   const steps = stepReasons(opts);
   const mine = opts.options.map(([name]) => name);
   // What a blocked issue goes under: the strongest of its reasons, in this order.
-  const rank = [...mine, g.step[0], g.decision[0], g.issue[0], g.plan[0], g.written[0]];
+  const rank = [...mine, n('step'), n('decision'), n('issue'), n('plan'), n('written')].filter(Boolean);
   const optionOf = reason => opts.on[reason]
-    || (steps.has(reason) ? g.step[0]
-      : reason === `a decision by ${opts.owner}` ? g.decision[0]
-        : reason.startsWith('issue #') ? g.issue[0] : g.written[0]);
+    || (steps.has(reason) && n('step') ? n('step')
+      : reason === `a decision by ${opts.owner}` ? n('decision')
+        : reason.startsWith('issue #') ? n('issue') : n('written'));
   if (row.reasons.length) {
-    const picks = row.reasons.map(optionOf);
-    return picks.sort((a, b) => (rank.indexOf(a) < 0 ? 99 : rank.indexOf(a)) - (rank.indexOf(b) < 0 ? 99 : rank.indexOf(b)))[0];
+    const picks = row.reasons.map(optionOf).filter(Boolean);
+    const at = name => (rank.indexOf(name) < 0 ? 99 : rank.indexOf(name));
+    return picks.sort((a, b) => at(a) - at(b))[0] || n('written') || n('owner');
   }
   const labels = row.whoLabels || [];
-  const person = () => (labels.includes('who:lawyer') ? g.lawyer[0] : labels.includes('who:together') ? g.device[0] : ownerOption(opts));
+  const person = () => (labels.includes('who:lawyer') && n('lawyer') ? n('lawyer') : labels.includes('who:together') && n('device') ? n('device') : n('owner'));
   if (row.handedOff) return person();
   // Claude's, or no who: label at all (anyone may take it).
-  if (labels.includes('who:claude') || !labels.length || row.who.includes('Claude')) return g.workable[0];
+  if (labels.includes('who:claude') || !labels.length || row.who.includes('Claude')) return n('workable');
   return person();
 }
 
