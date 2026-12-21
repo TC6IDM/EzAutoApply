@@ -6,6 +6,8 @@
 //   node .claude/skills/<prefix>-issues/bootstrap.mjs [--dry] [--new-board]
 //     --dry        print every change without making it
 //     --new-board  copy the template even if config.mjs's PROJECT already names a board
+//     --views      only the views pass on a board in use: board-sync.mjs (every view of the template board
+//                  made or brought up to date through the API, the grouping each needs printed as BY HAND)
 //
 // One step stays by hand (GitHub's API can't set it, and a copy doesn't bring it):
 // Workflows → "Auto-add to project", printed at the end.
@@ -19,6 +21,12 @@ import { planBoard, withProjectNumber, describe } from './board-plan.mjs';
 const { OWNER, REPO, PROJECT, LABELS, MILESTONES, BOARD, PREFIX } = config;
 const args = process.argv.slice(2);
 const dry = args.includes('--dry');
+if (args.includes('--views')) {
+  // The views come from the template board, kept in step by board-sync.mjs (claude-workflow#20, #27).
+  const { execFileSync } = await import('node:child_process');
+  execFileSync(process.execPath, [fileURLToPath(new URL('./board-sync.mjs', import.meta.url)), ...args.filter(a => a !== '--views')], { stdio: 'inherit' });
+  process.exit(0);
+}
 const read = list => gh(list);
 const write = (what, list) => { if (dry) { console.log(`[dry] ${what}`); return ''; } console.log(what); return read(list); };
 const gql = (query, vars = {}) => JSON.parse(read(['api', 'graphql', '-f', `query=${query}`, ...Object.entries(vars).flatMap(([k, v]) => ['-F', `${k}=${v}`])])).data;
@@ -101,4 +109,4 @@ else {
 }
 
 console.log(`\nBy hand, once: the board's ⋯ → Workflows → "Auto-add to project" → repo ${REPO}, filter is:issue is:open → Save and turn on.`);
-console.log(`Then: node .claude/skills/${PREFIX}-issues/sync-board.mjs (adds the open issues and fills the fields from labels).`);
+console.log(`Then: node .claude/skills/${PREFIX}-issues/sync-board.mjs (adds the open issues and fills the fields from labels), and board-sync.mjs (or bootstrap.mjs --views) for the template's views.`);

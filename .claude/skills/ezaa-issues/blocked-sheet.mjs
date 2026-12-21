@@ -8,10 +8,12 @@
 //   node blocked-sheet.mjs --issue 12   # writes it into that issue's body
 //   node blocked-sheet.mjs --issue      # the same, into config.mjs's BLOCKED.issue
 //   node blocked-sheet.mjs --json       # the rows, for anything else
+//   node blocked-sheet.mjs --board      # only the board's "Blocked on" field (--issue writes it too) [--dry]
 //
-// Read-only on GitHub except --issue, which replaces the body of the one issue named.
+// Read-only on GitHub except --issue, which replaces the body of the one issue named, and --board / --issue,
+// which write only the Project's "Blocked on" field (claude-workflow#27; `work.mjs tidy` runs it as well).
 // What is this repo's own (the sheet's issue, who the who: labels are, the issues that stand for an
-// account, extra labels that block) is BLOCKED in config.mjs; everything in it is optional.
+// account, extra labels that block, the board options of its own) is BLOCKED in config.mjs; everything in it is optional.
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { gh } from './gh.mjs';
@@ -22,7 +24,10 @@ const WHO = { 'who:claude': 'Claude', 'who:you': 'the owner', 'who:together': 't
 /** config.mjs's BLOCKED with every part filled in. */
 export function options(blocked = config.BLOCKED) {
   const b = blocked || {};
-  return { issue: b.issue || null, who: b.who || WHO, owner: b.owner || 'the owner', issues: b.issues || {}, causes: b.causes || [], labels: b.labels || {}, skip: b.skip || ['inbox', 'status:dashboard'] };
+  return {
+    issue: b.issue || null, who: b.who || WHO, owner: b.owner || 'the owner', issues: b.issues || {}, causes: b.causes || [], labels: b.labels || {}, skip: b.skip || ['inbox', 'status:dashboard'],
+    on: b.on || {}, options: b.options || [], field: b.field !== false,
+  };
 }
 
 export function fetchOpenIssues() {
@@ -79,10 +84,135 @@ export function classify(issue, openNumbers, titleOf = () => '', opts = options(
     blocked: reasons.length > 0, reasons: [...new Set(reasons)],
     handedOff: labels.has('status:claude-part-done'),
     who: who.length ? who : ['nobody named'],
+    whoLabels: [...labels].filter(label => label.startsWith('who:')),
     milestone: issue.milestone?.title || 'no milestone',
     parent: issue.parent?.number || null,
     progress: issue.subIssuesSummary?.total ? `${issue.subIssuesSummary.completed}/${issue.subIssuesSummary.total}` : null,
   };
+}
+
+// ---- the board's "Blocked on" field (claude-workflow#27) ----
+// Every open issue under one option, so a board view with its columns by this field sorts the work by what
+// each issue waits for. The options are generic; a repo names its own accounts or steps in BLOCKED.options
+// ([name, colour, description]) and maps the reasons that stand for them in BLOCKED.on ({ reason: option }).
+// The field is wholly worked out from the issues, so its options may be rewritten whenever they differ.
+export const FIELD = 'Blocked on';
+export const BLOCKED_ON = {
+  workable: ['Nothing: workable', 'GREEN', 'Not blocked: whoever it names can take it now.'],
+  decision: ['A decision', 'YELLOW', 'status:needs-decision: the owner decides first.'],
+  issue: ['Another issue', 'ORANGE', 'An open issue it is blocked by (a link or a "Blocked by #N" line).'],
+  step: ['An account or company step', 'RED', 'A step outside the code: an account, a company, a launch.'],
+  plan: ['A plan update', 'PURPLE', 'The plan or spec is updated first.'],
+  written: ['A reason written on the issue', 'GRAY', 'Blocked, for the reason the issue gives.'],
+  owner: ['The owner', 'BLUE', "Not blocked, but the owner's to do (who:you, or Claude's part done)."],
+  device: ['A real device or production', 'BLUE', 'who:together: a real phone, a Mac or production.'],
+  lawyer: ['A lawyer', 'PINK', 'who:lawyer.'],
+};
+const ownerOption = opts => opts.owner.charAt(0).toUpperCase() + opts.owner.slice(1);
+
+/** The field's options for this repo, in board order: [{ name, color, description }]. */
+export function fieldOptions(opts = options()) {
+  const o = ([name, color, description]) => ({ name, color, description });
+  const g = BLOCKED_ON;
+  return [g.workable, g.decision, g.issue, ...opts.options, g.step, g.plan, g.written, [ownerOption(opts), g.owner[1], g.owner[2].replace('the owner', opts.owner)], g.device, g.lawyer].map(o);
+}
+
+/** The reasons that stand for a step outside the code: what BLOCKED.issues, .causes and .labels name. */
+const stepReasons = opts => new Set([...Object.values(opts.issues), ...opts.causes.map(c => c.is), ...Object.values(opts.labels)]);
+
+/** The option a classify() row goes under; null for a parent, the Inbox or a dashboard issue. */
+export function blockedOn(row, opts = options()) {
+  if (row.epic || row.inbox) return null;
+  const g = BLOCKED_ON;
+  const steps = stepReasons(opts);
+  const mine = opts.options.map(([name]) => name);
+  // What a blocked issue goes under: the strongest of its reasons, in this order.
+  const rank = [...mine, g.step[0], g.decision[0], g.issue[0], g.plan[0], g.written[0]];
+  const optionOf = reason => opts.on[reason]
+    || (steps.has(reason) ? g.step[0]
+      : reason === `a decision by ${opts.owner}` ? g.decision[0]
+        : reason.startsWith('issue #') ? g.issue[0] : g.written[0]);
+  if (row.reasons.length) {
+    const picks = row.reasons.map(optionOf);
+    return picks.sort((a, b) => (rank.indexOf(a) < 0 ? 99 : rank.indexOf(a)) - (rank.indexOf(b) < 0 ? 99 : rank.indexOf(b)))[0];
+  }
+  const labels = row.whoLabels || [];
+  const person = () => (labels.includes('who:lawyer') ? g.lawyer[0] : labels.includes('who:together') ? g.device[0] : ownerOption(opts));
+  if (row.handedOff) return person();
+  // Claude's, or no who: label at all (anyone may take it).
+  if (labels.includes('who:claude') || !labels.length || row.who.includes('Claude')) return g.workable[0];
+  return person();
+}
+
+/** What the field itself needs: 'create' (none), 'options' (its options differ from `want`), or null. */
+export function fieldPlan(want, field) {
+  if (!field) return 'create';
+  return (field.options || []).map(o => o.name).join('|') === want.map(o => o.name).join('|') ? null : 'options';
+}
+
+/**
+ * The cards whose value must change: [{ itemId, number, from, to }]. `items` are the board's cards
+ * ({ id, repo, number, state, value }); only this repo's open issues are touched, and only when they differ.
+ */
+export function fieldChanges(items, wanted, repo) {
+  return items.filter(i => i.state === 'OPEN' && (!repo || !i.repo || i.repo === repo) && wanted.get(i.number) && wanted.get(i.number) !== i.value)
+    .map(i => ({ itemId: i.id, number: i.number, from: i.value || null, to: wanted.get(i.number) }));
+}
+
+const optionInput = list => `[${list.map(o => `{ name: ${JSON.stringify(o.name)}, color: ${o.color}, description: ${JSON.stringify(o.description || '')} }`).join(', ')}]`;
+const gqlRead = (query, vars = {}) => JSON.parse(gh(['api', 'graphql', '-f', `query=${query}`, ...Object.entries(vars).flatMap(([k, v]) => [typeof v === 'number' ? '-F' : '-f', `${k}=${v}`])])).data;
+// Setting a value or the options twice is the same as once (repeatable); making the field is not.
+const gqlWrite = (query, repeatable = true) => JSON.parse(gh(['api', 'graphql', '-f', `query=${query}`], { repeatable })).data;
+
+/**
+ * Writes the board's "Blocked on" field for every open issue whose value changed: the field made the first
+ * time, its options brought to fieldOptions() when they differ. Touches nothing else. Returns a summary line.
+ */
+export function syncField(rows, { dry = false, opts = options(), owner = config.OWNER, number = config.PROJECT, repo = config.REPO } = {}) {
+  if (!opts.field) return `${FIELD}: off (BLOCKED.field = false)`;
+  if (!number) return `${FIELD}: no PROJECT in config.mjs`;
+  const want = fieldOptions(opts);
+  const wanted = new Map(rows.map(row => [row.number, blockedOn(row, opts)]).filter(([, v]) => v));
+  const load = () => gqlRead(`query($o:String!,$n:Int!){ user(login:$o){ projectV2(number:$n){ id fields(first:50){ nodes { ... on ProjectV2SingleSelectField { id name options { id name } } } } } } }`, { o: owner, n: Number(number) }).user.projectV2;
+  const project = load();
+  let field = project.fields.nodes.find(f => f?.name === FIELD);
+  const plan = fieldPlan(want, field);
+  const notes = [];
+  if (plan === 'create') {
+    notes.push('field made');
+    if (dry) field = { id: null, options: want.map(o => ({ id: null, name: o.name })) };
+    else field = gqlWrite(`mutation { createProjectV2Field(input: { projectId: ${JSON.stringify(project.id)}, dataType: SINGLE_SELECT, name: ${JSON.stringify(FIELD)}, singleSelectOptions: ${optionInput(want)} }) { projectV2Field { ... on ProjectV2SingleSelectField { id name options { id name } } } } }`, false).createProjectV2Field.projectV2Field;
+  } else if (plan === 'options') {
+    // Wholly worked out from the issues, so a rewrite that clears values is put right below.
+    notes.push(`options ${field.options.map(o => o.name).join('|')} → ${want.map(o => o.name).join('|')}`);
+    if (dry) field = { ...field, options: want.map(o => ({ id: null, name: o.name })) };
+    else field = gqlWrite(`mutation { updateProjectV2Field(input: { fieldId: ${JSON.stringify(field.id)}, singleSelectOptions: ${optionInput(want)} }) { projectV2Field { ... on ProjectV2SingleSelectField { id name options { id name } } } } }`).updateProjectV2Field.projectV2Field;
+  }
+  const optionId = new Map(field.options.map(o => [o.name, o.id]));
+  const items = [];
+  let after = null;
+  do {
+    const page = gqlRead(`query($o:String!,$n:Int!${after ? ',$after:String' : ''}){ user(login:$o){ projectV2(number:$n){ items(first:100${after ? ', after:$after' : ''}){ pageInfo { hasNextPage endCursor }
+      nodes { id content { ... on Issue { number state repository { nameWithOwner } } } fieldValueByName(name:${JSON.stringify(FIELD)}){ ... on ProjectV2ItemFieldSingleSelectValue { name } } } } } } }`, { o: owner, n: Number(number), ...(after ? { after } : {}) }).user.projectV2.items;
+    for (const n of page.nodes) if (n.content?.number) items.push({ id: n.id, repo: n.content.repository?.nameWithOwner, number: n.content.number, state: n.content.state, value: plan === 'options' ? null : n.fieldValueByName?.name || null });
+    after = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
+  } while (after);
+  const changes = fieldChanges(items, wanted, repo);
+  for (const c of changes) {
+    if (dry) continue;
+    const option = optionId.get(c.to);
+    if (!option) throw new Error(`the ${FIELD} field has no option "${c.to}"`);
+    gqlWrite(`mutation { updateProjectV2ItemFieldValue(input: { projectId: ${JSON.stringify(project.id)}, itemId: ${JSON.stringify(c.itemId)}, fieldId: ${JSON.stringify(field.id)}, value: { singleSelectOptionId: ${JSON.stringify(option)} } }) { projectV2Item { id } } }`);
+  }
+  const counted = items.filter(i => i.state === 'OPEN' && wanted.has(i.number) && (!i.repo || i.repo === repo)).length;
+  return `${dry ? '[dry] ' : ''}${FIELD}: ${changes.length} of ${counted} card(s) ${dry ? 'would change' : 'changed'}${notes.length ? ` (${notes.join('; ')})` : ''}`;
+}
+
+/** The rows for every open issue, read from GitHub (the sheet and the field share them). */
+export function readRows(opts = options()) {
+  const issues = fetchOpenIssues();
+  const open = new Set(issues.map(issue => issue.number)), titles = new Map(issues.map(issue => [issue.number, issue.title]));
+  return issues.map(issue => classify(issue, open, n => titles.get(n) || '', opts));
 }
 
 const cell = text => String(text).replace(/\|/g, '\\|').replace(/\n/g, ' ');
@@ -128,10 +258,15 @@ export function invokedDirectly(moduleUrl, scriptPath) {
 
 if (invokedDirectly(import.meta.url, process.argv[1])) {
   const args = process.argv.slice(2);
-  const issues = fetchOpenIssues();
-  const open = new Set(issues.map(issue => issue.number)), titles = new Map(issues.map(issue => [issue.number, issue.title]));
-  const rows = issues.map(issue => classify(issue, open, n => titles.get(n) || ''));
-  if (args.includes('--json')) process.stdout.write(JSON.stringify(rows, null, 2) + '\n');
+  const rows = readRows();
+  // The board field goes with every refresh of the sheet, so the two never disagree; a failure there is
+  // said, and the sheet still goes out.
+  if (args.includes('--board') || args.includes('--issue')) {
+    try { console.log(syncField(rows, { dry: args.includes('--dry') })); }
+    catch (error) { console.error(`${FIELD} not written: ${String(error.message).split('\n')[0]}`); if (!args.includes('--issue')) process.exitCode = 1; }
+  }
+  if (args.includes('--board') && !args.includes('--issue')) { /* the field only */ }
+  else if (args.includes('--json')) process.stdout.write(JSON.stringify(rows, null, 2) + '\n');
   else {
     const text = sheet(rows);
     const at = args.indexOf('--issue');
