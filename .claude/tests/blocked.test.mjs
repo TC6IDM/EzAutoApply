@@ -65,11 +65,11 @@ test('a repo names its own steps as options of their own, and its owner', () => 
   assert.equal(blockedOn(r(issue(41, ['status:needs-plan-update'])), mine), 'A plan update');
   assert.equal(blockedOn(r(issue(42, ['status:needs-plan-update', 'status:needs-decision'])), mine), 'A decision', 'a decision outranks a plan update');
   assert.equal(blockedOn(r(issue(43, ['who:you'])), mine), 'The maintainer');
-  assert.equal(fieldOptions(options()).length, Object.keys(BLOCKED_ON).length, 'no repo options: the generic list');
+  assert.equal(fieldOptions(options({})).length, Object.keys(BLOCKED_ON).length, 'no repo options: the generic list');
 });
 
 test('the field is made, or its options rewritten, only when they differ; only changed open cards are written', () => {
-  const want = fieldOptions(options());
+  const want = fieldOptions(options({}));
   assert.equal(fieldPlan(want, null), 'create');
   assert.equal(fieldPlan(want, { options: want.map(o => ({ name: o.name })) }), null);
   assert.equal(fieldPlan(want, { options: [{ name: 'Nothing: workable' }] }), 'options');
